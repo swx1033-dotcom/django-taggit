@@ -244,3 +244,45 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
                 name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
             )
         ]
+
+
+class TagHistory(models.Model):
+    ACTION_ADDED = "added"
+    ACTION_REMOVED = "removed"
+    ACTION_CLEARED = "cleared"
+    ACTION_SET = "set"
+    ACTION_UNDO = "undo"
+
+    ACTION_CHOICES = [
+        (ACTION_ADDED, _("Added")),
+        (ACTION_REMOVED, _("Removed")),
+        (ACTION_CLEARED, _("Cleared")),
+        (ACTION_SET, _("Set")),
+        (ACTION_UNDO, _("Undo")),
+    ]
+
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    action = models.CharField(max_length=10, choices=ACTION_CHOICES, db_index=True)
+    actor = models.CharField(max_length=255, null=True, blank=True)
+    content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.CASCADE,
+        related_name="taggit_taghistory_items",
+    )
+    object_id = models.TextField(db_index=True)
+    tags = models.JSONField(default=list)
+    snapshot_before = models.JSONField(default=list)
+    snapshot_after = models.JSONField(default=list)
+
+    content_object = GenericForeignKey()
+
+    class Meta:
+        app_label = "taggit"
+        ordering = ["-timestamp"]
+        indexes = [
+            models.Index(fields=["content_type", "object_id"]),
+            models.Index(fields=["-timestamp"]),
+        ]
+
+    def __str__(self):
+        return f"{self.get_action_display()} on {self.content_type.model}({self.object_id}) at {self.timestamp}"

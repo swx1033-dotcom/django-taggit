@@ -1,0 +1,509 @@
+diff --git a/taggit/apps.py b/taggit/apps.py
+index 44f9b4e..493eccf 100644
+--- a/taggit/apps.py
++++ b/taggit/apps.py
+@@ -6,3 +6,9 @@ class TaggitAppConfig(BaseConfig):
+     name = "taggit"
+     verbose_name = _("Taggit")
+     default_auto_field = "django.db.models.AutoField"
++
++    def ready(self):
++        from taggit.handlers import record_tag_history
++        from taggit.signals import tag_action
++
++        tag_action.connect(record_tag_history)
+diff --git a/taggit/handlers.py b/taggit/handlers.py
+new file mode 100644
+index 0000000..aeaa49c
+--- /dev/null
++++ b/taggit/handlers.py
+@@ -0,0 +1,74 @@
++import threading
++
++from django.contrib.contenttypes.models import ContentType
++
++from taggit.models import TagHistory
++from taggit.utils import get_current_actor
++
++_batch_context = threading.local()
++
++
++def _is_batch_mode():
++    return getattr(_batch_context, "active", False)
++
++
++def _get_batch_buffer():
++    if not hasattr(_batch_context, "buffer"):
++        _batch_context.buffer = []
++    return _batch_context.buffer
++
++
++def _flush_batch_buffer():
++    buffer = _get_batch_buffer()
++    if buffer:
++        TagHistory.objects.bulk_create(buffer)
++        buffer.clear()
++
++
++class batch_history:
++    def __enter__(self):
++        _batch_context.active = True
++        if not hasattr(_batch_context, "buffer"):
++            _batch_context.buffer = []
++        return self
++
++    def __exit__(self, exc_type, exc_val, exc_tb):
++        try:
++            if exc_type is None:
++                _flush_batch_buffer()
++        finally:
++            _batch_context.active = False
++            _batch_context.buffer = []
++        return False
++
++
++def record_tag_history(sender, **kwargs):
++    instance = kwargs.get("instance")
++    action = kwargs.get("action")
++    tags = kwargs.get("tags", [])
++    snapshot_before = kwargs.get("snapshot_before", [])
++    snapshot_after = kwargs.get("snapshot_after", [])
++
++    if instance is None or action is None:
++        return
++
++    content_type = ContentType.objects.get_for_model(instance)
++
++    actor = get_current_actor()
++    if actor is None:
++        actor = ""
++
++    record = TagHistory(
++        action=action,
++        actor=actor,
++        content_type=content_type,
++        object_id=str(instance.pk),
++        tags=tags,
++        snapshot_before=snapshot_before,
++        snapshot_after=snapshot_after,
++    )
++
++    if _is_batch_mode():
++        _get_batch_buffer().append(record)
++    else:
++        record.save()
+diff --git a/taggit/management/commands/cleanup_tag_history.py b/taggit/management/commands/cleanup_tag_history.py
+new file mode 100644
+index 0000000..ebd7fd4
+--- /dev/null
++++ b/taggit/management/commands/cleanup_tag_history.py
+@@ -0,0 +1,48 @@
++from datetime import timedelta
++
++from django.core.management.base import BaseCommand
++from django.utils import timezone
++
++from taggit.models import TagHistory
++
++
++class Command(BaseCommand):
++    help = "Clean up old tag history records"
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--keep-days",
++            type=int,
++            default=90,
++            help="Delete history records older than this many days (default: 90)",
++        )
++        parser.add_argument(
++            "--dry-run",
++            action="store_true",
++            default=False,
++            help="Show how many records would be deleted without actually deleting",
++        )
++
++    def handle(self, *args, **options):
++        keep_days = options["keep_days"]
++        dry_run = options["dry_run"]
++        cutoff = timezone.now() - timedelta(days=keep_days)
++
++        qs = TagHistory.objects.filter(timestamp__lt=cutoff)
++        count = qs.count()
++
++        if dry_run:
++            self.stdout.write(
++                self.style.WARNING(
++                    f"[DRY RUN] Would delete {count} tag history record(s) "
++                    f"older than {keep_days} days."
++                )
++            )
++            return
++
++        deleted, _ = qs.delete()
++        self.stdout.write(
++            self.style.SUCCESS(
++                f"Deleted {deleted} tag history record(s) older than {keep_days} days."
++            )
++        )
+diff --git a/taggit/managers.py b/taggit/managers.py
+index 04d2afa..af1c1b5 100644
+--- a/taggit/managers.py
++++ b/taggit/managers.py
+@@ -22,8 +22,10 @@ from taggit.forms import TagField
+ from taggit.models import (
+     CommonGenericTaggedItemBase,
+     GenericUUIDTaggedItemBase,
++    TagHistory,
+     TaggedItem,
+ )
++from taggit.signals import tag_action
+ from taggit.utils import require_instance_manager
+ 
+ 
+@@ -66,15 +68,11 @@ class _TaggableManager(models.Manager):
+         self.model = model
+         self.instance = instance
+         self.prefetch_cache_name = prefetch_cache_name
++        self._skip_history = False
+ 
+         if ordering is not None:
+             self.ordering = ordering
+         elif instance:
+-            # When working off an instance (i.e. instance.tags.all())
+-            # we default to ordering by the PK of the through table
+-            #
+-            # (This ordering does not apply for queries at the model
+-            #  level, i.e. Model.tags.all())
+             related_name = self.through.tag.field.related_query_name()
+             self.ordering = [f"{related_name}__pk"]
+         else:
+@@ -163,6 +161,26 @@ class _TaggableManager(models.Manager):
+         if prefetch_cache:
+             prefetch_cache.pop(self.prefetch_cache_name, None)
+ 
++    def _get_current_tag_names(self):
++        db = router.db_for_read(self.through, instance=self.instance)
++        return list(
++            self.through._default_manager.using(db)
++            .filter(**self._lookup_kwargs())
++            .values_list("tag__name", flat=True)
++            .order_by("tag__name")
++        )
++
++    def _send_tag_action_signal(self, action, tag_names, snapshot_before, snapshot_after):
++        if not self._skip_history:
++            tag_action.send(
++                sender=self.through,
++                instance=self.instance,
++                action=action,
++                tags=tag_names,
++                snapshot_before=snapshot_before,
++                snapshot_after=snapshot_after,
++            )
++
+     @require_instance_manager
+     def add(self, *tags, through_defaults=None, tag_kwargs=None, **kwargs):
+         self._remove_prefetched_objects()
+@@ -170,11 +188,11 @@ class _TaggableManager(models.Manager):
+             tag_kwargs = {}
+         db = router.db_for_write(self.through, instance=self.instance)
+ 
++        snapshot_before = self._get_current_tag_names()
++
+         tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
+         new_ids = {t.pk for t in tag_objs}
+ 
+-        # NOTE: can we hardcode 'tag_id' here or should the column name be got
+-        # dynamically from somewhere?
+         vals = (
+             self.through._default_manager.using(db)
+             .values_list("tag_id", flat=True)
+@@ -208,6 +226,12 @@ class _TaggableManager(models.Manager):
+             using=db,
+         )
+ 
++        snapshot_after = self._get_current_tag_names()
++        added_tag_names = [t.name for t in tag_objs if t.pk in new_ids]
++        self._send_tag_action_signal(
++            TagHistory.ACTION_ADDED, added_tag_names, snapshot_before, snapshot_after
++        )
++
+     def _to_tag_model_instances(self, tags, tag_kwargs):
+         """
+         Takes an iterable containing either strings, tag objects, or a mixture
+@@ -302,43 +326,44 @@ class _TaggableManager(models.Manager):
+ 
+     @require_instance_manager
+     def set(self, tags, *, through_defaults=None, **kwargs):
+-        """
+-        Set the object's tags to the given n tags. If the clear kwarg is True
+-        then all existing tags are removed (using `.clear()`) and the new tags
+-        added. Otherwise, only those tags that are not present in the args are
+-        removed and any new tags added.
+-
+-        Any kwarg apart from 'clear' will be passed when adding tags.
+-
+-        """
+         db = router.db_for_write(self.through, instance=self.instance)
+ 
++        snapshot_before = self._get_current_tag_names()
++
+         clear = kwargs.pop("clear", False)
+         tag_kwargs = kwargs.pop("tag_kwargs", {})
+ 
+-        if clear:
+-            self.clear()
+-            self.add(*tags, **kwargs)
+-        else:
+-            # make sure we're working with a collection of a uniform type
+-            objs = self._to_tag_model_instances(tags, tag_kwargs)
+-
+-            # get the existing tag strings
+-            old_tag_strs = set(
+-                self.through._default_manager.using(db)
+-                .filter(**self._lookup_kwargs())
+-                .values_list("tag__name", flat=True)
+-            )
++        self._skip_history = True
++        try:
++            if clear:
++                self.clear()
++                self.add(*tags, **kwargs)
++            else:
++                objs = self._to_tag_model_instances(tags, tag_kwargs)
+ 
+-            new_objs = []
+-            for obj in objs:
+-                if obj.name in old_tag_strs:
+-                    old_tag_strs.remove(obj.name)
+-                else:
+-                    new_objs.append(obj)
++                old_tag_strs = set(
++                    self.through._default_manager.using(db)
++                    .filter(**self._lookup_kwargs())
++                    .values_list("tag__name", flat=True)
++                )
+ 
+-            self.remove(*old_tag_strs)
+-            self.add(*new_objs, through_defaults=through_defaults, **kwargs)
++                new_objs = []
++                for obj in objs:
++                    if obj.name in old_tag_strs:
++                        old_tag_strs.remove(obj.name)
++                    else:
++                        new_objs.append(obj)
++
++                self.remove(*old_tag_strs)
++                self.add(*new_objs, through_defaults=through_defaults, **kwargs)
++        finally:
++            self._skip_history = False
++
++        snapshot_after = self._get_current_tag_names()
++        new_tag_names = list(set(snapshot_after) - set(snapshot_before))
++        self._send_tag_action_signal(
++            TagHistory.ACTION_SET, new_tag_names, snapshot_before, snapshot_after
++        )
+ 
+     @require_instance_manager
+     def remove(self, *tags):
+@@ -348,6 +373,8 @@ class _TaggableManager(models.Manager):
+         self._remove_prefetched_objects()
+         db = router.db_for_write(self.through, instance=self.instance)
+ 
++        snapshot_before = self._get_current_tag_names()
++
+         qs = (
+             self.through._default_manager.using(db)
+             .filter(**self._lookup_kwargs())
+@@ -376,11 +403,19 @@ class _TaggableManager(models.Manager):
+             using=db,
+         )
+ 
++        snapshot_after = self._get_current_tag_names()
++        removed_tag_names = list(set(snapshot_before) - set(snapshot_after))
++        self._send_tag_action_signal(
++            TagHistory.ACTION_REMOVED, removed_tag_names, snapshot_before, snapshot_after
++        )
++
+     @require_instance_manager
+     def clear(self):
+         self._remove_prefetched_objects()
+         db = router.db_for_write(self.through, instance=self.instance)
+ 
++        snapshot_before = self._get_current_tag_names()
++
+         signals.m2m_changed.send(
+             sender=self.through,
+             action="pre_clear",
+@@ -403,6 +438,83 @@ class _TaggableManager(models.Manager):
+             using=db,
+         )
+ 
++        snapshot_after = self._get_current_tag_names()
++        self._send_tag_action_signal(
++            TagHistory.ACTION_CLEARED, snapshot_before, snapshot_before, snapshot_after
++        )
++
++    @require_instance_manager
++    def history(self, since=None, until=None, limit=None, offset=0):
++        content_type = ContentType.objects.get_for_model(self.instance)
++        qs = TagHistory.objects.filter(
++            content_type=content_type,
++            object_id=str(self.instance.pk),
++        ).order_by("-timestamp")
++
++        if since is not None:
++            qs = qs.filter(timestamp__gte=since)
++        if until is not None:
++            qs = qs.filter(timestamp__lte=until)
++        if limit is not None:
++            qs = qs[offset : offset + limit]
++        elif offset:
++            qs = qs[offset:]
++
++        return qs
++
++    @require_instance_manager
++    def undo(self, step=1):
++        content_type = ContentType.objects.get_for_model(self.instance)
++        history_records = list(
++            TagHistory.objects.filter(
++                content_type=content_type,
++                object_id=str(self.instance.pk),
++            ).order_by("-timestamp")[:step]
++        )
++
++        if not history_records:
++            return False
++
++        target_record = history_records[-1]
++        target_tags = target_record.snapshot_before
++
++        snapshot_before = self._get_current_tag_names()
++
++        self._skip_history = True
++        try:
++            self.through._default_manager.filter(**self._lookup_kwargs()).delete()
++            if target_tags:
++                self.add(*target_tags)
++        finally:
++            self._skip_history = False
++
++        snapshot_after = self._get_current_tag_names()
++        self._send_tag_action_signal(
++            TagHistory.ACTION_UNDO,
++            target_record.tags,
++            snapshot_before,
++            snapshot_after,
++        )
++
++        return True
++
++    @require_instance_manager
++    def diff(self, history_id1, history_id2):
++        try:
++            record1 = TagHistory.objects.get(pk=history_id1)
++            record2 = TagHistory.objects.get(pk=history_id2)
++        except TagHistory.DoesNotExist:
++            raise ValueError("One or both history records not found")
++
++        tags1 = set(record1.snapshot_after)
++        tags2 = set(record2.snapshot_after)
++
++        return {
++            "added": sorted(tags2 - tags1),
++            "removed": sorted(tags1 - tags2),
++            "unchanged": sorted(tags1 & tags2),
++        }
++
+     def most_common(self, min_count=None, extra_filters=None):
+         queryset = (
+             self.get_queryset(extra_filters)
+diff --git a/taggit/models.py b/taggit/models.py
+index 016c95b..4fe6d10 100644
+--- a/taggit/models.py
++++ b/taggit/models.py
+@@ -244,3 +244,45 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
+                 name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
+             )
+         ]
++
++
++class TagHistory(models.Model):
++    ACTION_ADDED = "added"
++    ACTION_REMOVED = "removed"
++    ACTION_CLEARED = "cleared"
++    ACTION_SET = "set"
++    ACTION_UNDO = "undo"
++
++    ACTION_CHOICES = [
++        (ACTION_ADDED, _("Added")),
++        (ACTION_REMOVED, _("Removed")),
++        (ACTION_CLEARED, _("Cleared")),
++        (ACTION_SET, _("Set")),
++        (ACTION_UNDO, _("Undo")),
++    ]
++
++    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
++    action = models.CharField(max_length=10, choices=ACTION_CHOICES, db_index=True)
++    actor = models.CharField(max_length=255, null=True, blank=True)
++    content_type = models.ForeignKey(
++        ContentType,
++        on_delete=models.CASCADE,
++        related_name="taggit_taghistory_items",
++    )
++    object_id = models.TextField(db_index=True)
++    tags = models.JSONField(default=list)
++    snapshot_before = models.JSONField(default=list)
++    snapshot_after = models.JSONField(default=list)
++
++    content_object = GenericForeignKey()
++
++    class Meta:
++        app_label = "taggit"
++        ordering = ["-timestamp"]
++        indexes = [
++            models.Index(fields=["content_type", "object_id"]),
++            models.Index(fields=["-timestamp"]),
++        ]
++
++    def __str__(self):
++        return f"{self.get_action_display()} on {self.content_type.model}({self.object_id}) at {self.timestamp}"
+diff --git a/taggit/signals.py b/taggit/signals.py
+new file mode 100644
+index 0000000..7c05c39
+--- /dev/null
++++ b/taggit/signals.py
+@@ -0,0 +1,3 @@
++import django.dispatch
++
++tag_action = django.dispatch.Signal()
+diff --git a/taggit/utils.py b/taggit/utils.py
+index aadb914..e1c3185 100644
+--- a/taggit/utils.py
++++ b/taggit/utils.py
+@@ -1,7 +1,23 @@
++import threading
++
+ from django.conf import settings
+ from django.utils.functional import wraps
+ from django.utils.module_loading import import_string
+ 
++_tag_history_context = threading.local()
++
++
++def set_current_actor(actor):
++    _tag_history_context.actor = actor
++
++
++def get_current_actor():
++    return getattr(_tag_history_context, "actor", None)
++
++
++def clear_current_actor():
++    _tag_history_context.actor = None
++
+ 
+ def _parse_tags(tagstring):
+     """

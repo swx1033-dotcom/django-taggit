@@ -1,6 +1,22 @@
+import threading
+
 from django.conf import settings
 from django.utils.functional import wraps
 from django.utils.module_loading import import_string
+
+_tag_history_context = threading.local()
+
+
+def set_current_actor(actor):
+    _tag_history_context.actor = actor
+
+
+def get_current_actor():
+    return getattr(_tag_history_context, "actor", None)
+
+
+def clear_current_actor():
+    _tag_history_context.actor = None
 
 
 def _parse_tags(tagstring):
