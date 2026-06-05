@@ -1,0 +1,10 @@
+django, python web framework
+js, javascript, ecmascript
+ai, artificial intelligence, machine learning, ml, deep learning, nlp
+db, database, sql, nosql
+api, rest, restful, webhook
+css, stylesheet, style
+ui, user interface, frontend
+ux, user experience, usability
+devops, ci/cd, deployment, infrastructure
+testing, unit test, integration test, qa

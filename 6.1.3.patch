@@ -1,0 +1,1021 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+new file mode 100644
+index 0000000..6480a21
+--- /dev/null
++++ b/docker-compose.yml
+@@ -0,0 +1,54 @@
++version: "3.8"
++
++services:
++  elasticsearch:
++    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.25
++    container_name: taggit-es
++    environment:
++      - discovery.type=single-node
++      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
++      - xpack.security.enabled=false
++      - bootstrap.memory_lock=true
++      - network.host=0.0.0.0
++    ulimits:
++      memlock:
++        soft: -1
++        hard: -1
++      nofile:
++        soft: 65536
++        hard: 65536
++    ports:
++      - "9200:9200"
++      - "9300:9300"
++    volumes:
++      - es_data:/usr/share/elasticsearch/data
++      - ./taggit/elasticsearch/synonyms.txt:/usr/share/elasticsearch/config/analysis/synonyms.txt:ro
++    healthcheck:
++      test: ["CMD-SHELL", "curl -fsSL http://localhost:9200/_cluster/health || exit 1"]
++      interval: 10s
++      timeout: 5s
++      retries: 10
++      start_period: 40s
++    networks:
++      - taggit-net
++
++  kibana:
++    image: docker.elastic.co/kibana/kibana:7.17.25
++    container_name: taggit-kibana
++    environment:
++      - ELASTICSEARCH_HOSTS=http://taggit-es:9200
++    ports:
++      - "5601:5601"
++    depends_on:
++      elasticsearch:
++        condition: service_healthy
++    networks:
++      - taggit-net
++
++volumes:
++  es_data:
++    driver: local
++
++networks:
++  taggit-net:
++    driver: bridge
+\ No newline at end of file
+diff --git a/taggit/apps.py b/taggit/apps.py
+index 44f9b4e..b7df5c1 100644
+--- a/taggit/apps.py
++++ b/taggit/apps.py
+@@ -1,4 +1,5 @@
+ from django.apps import AppConfig as BaseConfig
++from django.conf import settings
+ from django.utils.translation import gettext_lazy as _
+ 
+ 
+@@ -6,3 +7,10 @@ class TaggitAppConfig(BaseConfig):
+     name = "taggit"
+     verbose_name = _("Taggit")
+     default_auto_field = "django.db.models.AutoField"
++
++    def ready(self):
++        if not getattr(settings, "TAGGIT_ES_AUTO_SYNC", False):
++            return
++        from taggit.elasticsearch.signals import register_signals
++
++        register_signals()
+diff --git a/taggit/elasticsearch/__init__.py b/taggit/elasticsearch/__init__.py
+new file mode 100644
+index 0000000..b0779be
+--- /dev/null
++++ b/taggit/elasticsearch/__init__.py
+@@ -0,0 +1,5 @@
++from taggit.elasticsearch.client import ElasticsearchClient
++from taggit.elasticsearch.search import TagSearch
++from taggit.elasticsearch.signals import register_signals
++
++__all__ = ["ElasticsearchClient", "TagSearch", "register_signals"]
+\ No newline at end of file
+diff --git a/taggit/elasticsearch/client.py b/taggit/elasticsearch/client.py
+new file mode 100644
+index 0000000..f9446d1
+--- /dev/null
++++ b/taggit/elasticsearch/client.py
+@@ -0,0 +1,304 @@
++import logging
++
++from django.conf import settings
++
++logger = logging.getLogger(__name__)
++
++DEFAULT_HOSTS = ["http://localhost:9200"]
++DEFAULT_TIMEOUT = 30
++DEFAULT_CHUNK_SIZE = 2000
++
++
++def _get_es_hosts():
++    return getattr(settings, "TAGGIT_ES_HOSTS", DEFAULT_HOSTS)
++
++
++def _get_timeout():
++    return getattr(settings, "TAGGIT_ES_TIMEOUT", DEFAULT_TIMEOUT)
++
++
++def _get_chunk_size():
++    return getattr(settings, "TAGGIT_ES_CHUNK_SIZE", DEFAULT_CHUNK_SIZE)
++
++
++class ElasticsearchClient:
++    _instance = None
++
++    def __init__(self, hosts=None, timeout=None):
++        from elasticsearch import Elasticsearch
++
++        self._hosts = hosts or _get_es_hosts()
++        self._timeout = timeout or _get_timeout()
++        self._es = None
++        self._configured = bool(getattr(settings, "TAGGIT_ES_HOSTS", None))
++
++    @classmethod
++    def instance(cls):
++        if cls._instance is None:
++            cls._instance = cls()
++        return cls._instance
++
++    @property
++    def enabled(self):
++        return self._configured
++
++    @property
++    def es(self):
++        if self._es is None:
++            from elasticsearch import Elasticsearch
++
++            self._es = Elasticsearch(
++                hosts=self._hosts,
++                request_timeout=self._timeout,
++            )
++        return self._es
++
++    def ping(self):
++        if not self.enabled:
++            return False
++        try:
++            return self.es.ping()
++        except Exception:
++            return False
++
++    def get_index_name(self):
++        return getattr(settings, "TAGGIT_ES_INDEX_NAME", "taggit_tags")
++
++    def index_exists(self):
++        if not self.enabled:
++            return False
++        return self.es.indices.exists(index=self.get_index_name())
++
++    def create_index(self, force=False):
++        if not self.enabled:
++            return False
++        index_name = self.get_index_name()
++        if self.index_exists():
++            if force:
++                self.es.indices.delete(index=index_name)
++            else:
++                logger.info("Index %s already exists, skipping creation.", index_name)
++                return False
++        self.es.indices.create(index=index_name, body=INDEX_MAPPING)
++        logger.info("Index %s created successfully.", index_name)
++        return True
++
++    def delete_index(self):
++        if not self.enabled:
++            return False
++        if self.index_exists():
++            self.es.indices.delete(index=self.get_index_name())
++            logger.info("Index %s deleted.", self.get_index_name())
++            return True
++        return False
++
++    def bulk_index(self, actions, chunk_size=None):
++        if not self.enabled or not actions:
++            return 0
++        from elasticsearch.helpers import bulk
++
++        chunk_size = chunk_size or _get_chunk_size()
++        success, errors = bulk(
++            self.es,
++            actions,
++            chunk_size=chunk_size,
++            raise_on_error=False,
++            refresh=False,
++        )
++        if errors:
++            logger.warning("Bulk indexing completed with %d errors.", len(errors))
++        return success
++
++    def refresh(self):
++        if not self.enabled:
++            return
++        self.es.indices.refresh(index=self.get_index_name())
++
++    def index_document(self, doc_id, body):
++        if not self.enabled:
++            return None
++        return self.es.index(
++            index=self.get_index_name(),
++            id=doc_id,
++            body=body,
++            refresh=True,
++        )
++
++    def update_document(self, doc_id, body):
++        if not self.enabled:
++            return None
++        return self.es.update(
++            index=self.get_index_name(),
++            id=doc_id,
++            body={"doc": body},
++            refresh=True,
++        )
++
++    def delete_document(self, doc_id):
++        if not self.enabled:
++            return None
++        try:
++            return self.es.delete(
++                index=self.get_index_name(),
++                id=doc_id,
++                refresh=True,
++            )
++        except Exception:
++            logger.debug("Document %s not found for deletion.", doc_id)
++            return None
++
++    def search(self, body):
++        if not self.enabled:
++            return {"hits": {"total": 0, "hits": []}}
++        return self.es.search(index=self.get_index_name(), body=body)
++
++    def mget(self, doc_ids):
++        if not self.enabled:
++            return {"docs": []}
++        return self.es.mget(
++            index=self.get_index_name(),
++            body={"ids": doc_ids},
++        )
++
++    @staticmethod
++    def document_from_tag(tag):
++        from django.contrib.contenttypes.models import ContentType
++
++        tag_obj = tag
++        content_types_data = []
++        try:
++            through = tag._meta.get_field(
++                "taggit_taggeditem_items"
++            ).related_model
++            tagged_items = through._default_manager.filter(tag=tag).select_related(
++                "content_type"
++            )
++            ct_set = set()
++            for item in tagged_items:
++                ct_key = (item.content_type.app_label, item.content_type.model)
++                if ct_key not in ct_set:
++                    ct_set.add(ct_key)
++                    content_types_data.append({
++                        "app_label": item.content_type.app_label,
++                        "model": item.content_type.model,
++                    })
++        except Exception:
++            pass
++
++        return {
++            "name": tag.name,
++            "slug": tag.slug,
++            "usage_count": tag.taggit_taggeditem_items.count() if hasattr(
++                tag, "taggit_taggeditem_items"
++            ) else 0,
++            "content_types": content_types_data,
++        }
++
++
++INDEX_MAPPING = {
++    "settings": {
++        "index": {
++            "number_of_shards": 1,
++            "number_of_replicas": 0,
++            "refresh_interval": "1s",
++        },
++        "analysis": {
++            "filter": {
++                "english_stop": {"type": "stop", "stopwords": "_english_"},
++                "english_stemmer": {"type": "stemmer", "language": "english"},
++                "synonym_filter": {
++                    "type": "synonym",
++                    "synonyms_path": "analysis/synonyms.txt",
++                },
++                "edge_ngram_filter": {
++                    "type": "edge_ngram",
++                    "min_gram": 1,
++                    "max_gram": 20,
++                },
++            },
++            "analyzer": {
++                "tag_analyzer": {
++                    "type": "custom",
++                    "tokenizer": "standard",
++                    "filter": [
++                        "lowercase",
++                        "english_stop",
++                        "english_stemmer",
++                    ],
++                },
++                "tag_analyzer_with_synonyms": {
++                    "type": "custom",
++                    "tokenizer": "standard",
++                    "filter": [
++                        "lowercase",
++                        "english_stop",
++                        "synonym_filter",
++                        "english_stemmer",
++                    ],
++                },
++                "tag_prefix_analyzer": {
++                    "type": "custom",
++                    "tokenizer": "standard",
++                    "filter": [
++                        "lowercase",
++                        "edge_ngram_filter",
++                    ],
++                },
++                "ik_max_word_analyzer": {
++                    "type": "custom",
++                    "tokenizer": "ik_max_word",
++                    "filter": ["lowercase"],
++                },
++                "ik_smart_analyzer": {
++                    "type": "custom",
++                    "tokenizer": "ik_smart",
++                    "filter": ["lowercase"],
++                },
++            },
++        },
++    },
++    "mappings": {
++        "dynamic": "strict",
++        "properties": {
++            "name": {
++                "type": "text",
++                "analyzer": "tag_analyzer",
++                "search_analyzer": "tag_analyzer_with_synonyms",
++                "fields": {
++                    "raw": {"type": "keyword"},
++                    "prefix": {
++                        "type": "text",
++                        "analyzer": "tag_prefix_analyzer",
++                        "search_analyzer": "standard",
++                    },
++                    "ik_max": {
++                        "type": "text",
++                        "analyzer": "ik_max_word_analyzer",
++                    },
++                    "ik_smart": {
++                        "type": "text",
++                        "analyzer": "ik_smart_analyzer",
++                    },
++                },
++            },
++            "slug": {"type": "keyword"},
++            "usage_count": {"type": "integer"},
++            "content_types": {
++                "type": "nested",
++                "properties": {
++                    "app_label": {"type": "keyword"},
++                    "model": {"type": "keyword"},
++                },
++            },
++        },
++    },
++}
++
++
++TAG_SYNONYMS = [
++    "django, python web framework",
++    "js, javascript",
++    "ai, artificial intelligence, ml, machine learning",
++    "db, database",
++    "api, rest, restful",
++]
+\ No newline at end of file
+diff --git a/taggit/elasticsearch/management/__init__.py b/taggit/elasticsearch/management/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/taggit/elasticsearch/management/commands/__init__.py b/taggit/elasticsearch/management/commands/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/taggit/elasticsearch/management/commands/rebuild_index.py b/taggit/elasticsearch/management/commands/rebuild_index.py
+new file mode 100644
+index 0000000..a06d27c
+--- /dev/null
++++ b/taggit/elasticsearch/management/commands/rebuild_index.py
+@@ -0,0 +1,119 @@
++import logging
++
++from django.core.management.base import BaseCommand
++
++from taggit.models import Tag
++
++logger = logging.getLogger(__name__)
++
++
++class Command(BaseCommand):
++    help = "Rebuild the Elasticsearch index for django-taggit tags"
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--chunk-size",
++            type=int,
++            default=2000,
++            help="Number of documents per bulk request (default: 2000)",
++        )
++        parser.add_argument(
++            "--force",
++            action="store_true",
++            default=False,
++            help="Delete and recreate the index before rebuilding",
++        )
++        parser.add_argument(
++            "--no-refresh",
++            action="store_true",
++            default=False,
++            help="Skip refreshing the index after rebuild",
++        )
++        parser.add_argument(
++            "--quiet",
++            action="store_true",
++            default=False,
++            help="Suppress progress output",
++        )
++
++    def handle(self, *args, **options):
++        from taggit.elasticsearch.client import ElasticsearchClient
++
++        client = ElasticsearchClient.instance()
++
++        if not client.enabled:
++            self.stdout.write(
++                self.style.ERROR(
++                    "Elasticsearch is not configured. "
++                    "Set TAGGIT_ES_HOSTS in your Django settings."
++                )
++            )
++            return
++
++        if not client.ping():
++            self.stdout.write(
++                self.style.ERROR(
++                    "Could not connect to Elasticsearch at %s" % client._hosts
++                )
++            )
++            return
++
++        chunk_size = options["chunk_size"]
++        force = options["force"]
++        quiet = options["quiet"]
++
++        if force:
++            if not quiet:
++                self.stdout.write("Deleting existing index...")
++            client.delete_index()
++
++        if not quiet:
++            self.stdout.write("Creating index with mapping...")
++        client.create_index(force=force)
++
++        if not quiet:
++            self.stdout.write("Indexing tags...")
++
++        total = Tag.objects.count()
++        if total == 0:
++            if not quiet:
++                self.stdout.write(self.style.SUCCESS("No tags to index."))
++            return
++
++        indexed = 0
++        actions = []
++        for tag in Tag.objects.iterator(chunk_size=chunk_size):
++            doc = client.document_from_tag(tag)
++            actions.append({
++                "_index": client.get_index_name(),
++                "_id": str(tag.pk),
++                "_source": doc,
++            })
++            if len(actions) >= chunk_size:
++                client.bulk_index(actions, chunk_size=chunk_size)
++                indexed += len(actions)
++                if not quiet:
++                    self.stdout.write(
++                        f"  Indexed {indexed}/{total} tags..."
++                    )
++                actions = []
++
++        if actions:
++            client.bulk_index(actions, chunk_size=chunk_size)
++            indexed += len(actions)
++            if not quiet:
++                self.stdout.write(
++                    f"  Indexed {indexed}/{total} tags..."
++                )
++
++        if not options["no_refresh"]:
++            if not quiet:
++                self.stdout.write("Refreshing index...")
++            client.refresh()
++
++        if not quiet:
++            self.stdout.write(
++                self.style.SUCCESS(
++                    f"Successfully indexed {indexed} tags."
++                )
++            )
+\ No newline at end of file
+diff --git a/taggit/elasticsearch/search.py b/taggit/elasticsearch/search.py
+new file mode 100644
+index 0000000..3c4f6ea
+--- /dev/null
++++ b/taggit/elasticsearch/search.py
+@@ -0,0 +1,384 @@
++import logging
++
++logger = logging.getLogger(__name__)
++
++
++class TagSearch:
++
++    def __init__(self, client=None):
++        from .client import ElasticsearchClient
++
++        self._client = client or ElasticsearchClient.instance()
++
++    @property
++    def client(self):
++        return self._client
++
++    @property
++    def enabled(self):
++        return self.client.enabled and self.client.ping()
++
++    def search(
++        self,
++        query,
++        size=20,
++        content_type_filters=None,
++        prefix_match=True,
++        fuzzy_match=True,
++        fuzzy_fuzziness="AUTO",
++    ):
++        if not self.enabled or not query:
++            return {"results": [], "total": 0}
++
++        must_clauses = []
++        should_clauses = []
++
++        exact_match = {
++            "term": {
++                "name.raw": {
++                    "value": query,
++                    "boost": 10.0,
++                }
++            }
++        }
++        must_clauses.append(exact_match)
++
++        if prefix_match:
++            prefix_clause = {
++                "match_phrase_prefix": {
++                    "name": {
++                        "query": query,
++                        "boost": 3.0,
++                        "max_expansions": 50,
++                    }
++                }
++            }
++            should_clauses.append(prefix_clause)
++
++        text_match = {
++            "match": {
++                "name": {
++                    "query": query,
++                    "boost": 2.0,
++                    "operator": "or",
++                }
++            }
++        }
++        should_clauses.append(text_match)
++
++        if fuzzy_match:
++            fuzzy_clause = {
++                "match": {
++                    "name": {
++                        "query": query,
++                        "fuzziness": fuzzy_fuzziness,
++                        "boost": 1.0,
++                    }
++                }
++            }
++            should_clauses.append(fuzzy_clause)
++
++        # Chinese support
++        chinese_clause = {
++            "multi_match": {
++                "query": query,
++                "fields": ["name.ik_max^2", "name.ik_smart^1.5"],
++                "type": "best_fields",
++                "boost": 2.0,
++            }
++        }
++        should_clauses.append(chinese_clause)
++
++        body = {
++            "query": {
++                "bool": {
++                    "must": must_clauses,
++                    "should": should_clauses,
++                    "minimum_should_match": 0,
++                }
++            },
++            "size": size,
++        }
++
++        if content_type_filters:
++            self._apply_content_type_filter(body, content_type_filters)
++
++        return self._execute_search(body)
++
++    def prefix_search(self, prefix, size=20, content_type_filters=None):
++        if not self.enabled or not prefix:
++            return {"results": [], "total": 0}
++
++        body = {
++            "query": {
++                "bool": {
++                    "should": [
++                        {
++                            "prefix": {
++                                "name.raw": {
++                                    "value": prefix,
++                                    "boost": 5.0,
++                                }
++                            }
++                        },
++                        {
++                            "match_phrase_prefix": {
++                                "name": {
++                                    "query": prefix,
++                                    "boost": 3.0,
++                                }
++                            }
++                        },
++                        {
++                            "match_phrase_prefix": {
++                                "name.prefix": {
++                                    "query": prefix,
++                                    "boost": 2.0,
++                                }
++                            }
++                        },
++                    ],
++                    "minimum_should_match": 1,
++                }
++            },
++            "size": size,
++        }
++
++        if content_type_filters:
++            self._apply_content_type_filter(body, content_type_filters)
++
++        return self._execute_search(body)
++
++    def fuzzy_search(
++        self, query, fuzziness="AUTO", size=20, content_type_filters=None
++    ):
++        if not self.enabled or not query:
++            return {"results": [], "total": 0}
++
++        body = {
++            "query": {
++                "fuzzy": {
++                    "name.raw": {
++                        "value": query,
++                        "fuzziness": fuzziness,
++                        "prefix_length": 1,
++                    }
++                }
++            },
++            "size": size,
++        }
++
++        if content_type_filters:
++            self._apply_content_type_filter(body, content_type_filters)
++
++        return self._execute_search(body)
++
++    def recommend_tags_from_text(self, text, max_tags=10, content_type_filters=None):
++        if not self.enabled or not text:
++            return {"results": [], "total": 0}
++
++        body = {
++            "query": {
++                "bool": {
++                    "should": [
++                        {
++                            "match": {
++                                "name": {
++                                    "query": text,
++                                    "operator": "or",
++                                    "boost": 2.0,
++                                }
++                            }
++                        },
++                        {
++                            "match": {
++                                "name.ik_max": {
++                                    "query": text,
++                                    "boost": 1.5,
++                                }
++                            }
++                        },
++                        {
++                            "match_phrase": {
++                                "name": {
++                                    "query": text,
++                                    "slop": 3,
++                                    "boost": 3.0,
++                                }
++                            }
++                        },
++                    ],
++                    "minimum_should_match": 1,
++                }
++            },
++            "size": max_tags,
++            "sort": [
++                {"usage_count": {"order": "desc"}},
++                "_score",
++            ],
++            "highlight": {
++                "fields": {
++                    "name": {
++                        "fragment_size": 100,
++                        "number_of_fragments": 1,
++                    }
++                }
++            },
++        }
++
++        if content_type_filters:
++            self._apply_content_type_filter(body, content_type_filters)
++
++        return self._execute_search(body)
++
++    def similar_tags(self, tag_id, size=10, content_type_filters=None):
++        if not self.enabled:
++            return {"results": [], "total": 0}
++
++        from taggit.models import Tag, TaggedItem
++
++        try:
++            source_tag = Tag.objects.get(pk=tag_id)
++        except Tag.DoesNotExist:
++            return {"results": [], "total": 0}
++
++        tagged_items = TaggedItem.objects.filter(tag=source_tag).values_list(
++            "object_id", "content_type_id"
++        )
++
++        if not tagged_items:
++            co_tag_ids = []
++        else:
++            object_ids = [item[0] for item in tagged_items]
++            content_type_ids = {item[1] for item in tagged_items}
++            co_tagged = (
++                TaggedItem.objects.filter(
++                    object_id__in=object_ids,
++                    content_type_id__in=content_type_ids,
++                )
++                .exclude(tag_id=tag_id)
++                .values_list("tag_id", flat=True)
++                .distinct()
++            )
++            co_tag_ids = list(co_tagged)
++
++        if not co_tag_ids:
++            return {"results": [], "total": 0}
++
++        body = {
++            "query": {
++                "bool": {
++                    "must": [
++                        {
++                            "ids": {
++                                "values": [str(tid) for tid in co_tag_ids],
++                            }
++                        }
++                    ],
++                    "must_not": [
++                        {"ids": {"values": [str(tag_id)]}},
++                    ],
++                }
++            },
++            "size": size,
++            "sort": [
++                {"usage_count": {"order": "desc"}},
++            ],
++        }
++
++        if content_type_filters:
++            self._apply_content_type_filter(body, content_type_filters)
++
++        return self._execute_search(body)
++
++    def similar_tags_by_name(self, tag_name, size=10, content_type_filters=None):
++        if not self.enabled or not tag_name:
++            return {"results": [], "total": 0}
++
++        from taggit.models import Tag
++
++        try:
++            tag = Tag.objects.get(name=tag_name)
++            return self.similar_tags(tag.pk, size=size, content_type_filters=content_type_filters)
++        except Tag.DoesNotExist:
++            return {"results": [], "total": 0}
++
++    def get_tag(self, tag_id):
++        if not self.enabled:
++            return None
++        try:
++            response = self.client.mget([str(tag_id)])
++            docs = response.get("docs", [])
++            if docs and docs[0].get("found"):
++                return self._format_hit(docs[0])
++        except Exception:
++            logger.exception("Failed to get tag %s from ES", tag_id)
++        return None
++
++    def get_tags(self, tag_ids):
++        if not self.enabled or not tag_ids:
++            return []
++        try:
++            response = self.client.mget([str(tid) for tid in tag_ids])
++            docs = response.get("docs", [])
++            return [self._format_hit(doc) for doc in docs if doc.get("found")]
++        except Exception:
++            logger.exception("Failed to get tags from ES")
++            return []
++
++    def _apply_content_type_filter(self, body, content_type_filters):
++        nested_filters = []
++        for f in content_type_filters:
++            must_terms = []
++            if "app_label" in f:
++                must_terms.append(
++                    {"term": {"content_types.app_label": f["app_label"]}}
++                )
++            if "model" in f:
++                must_terms.append(
++                    {"term": {"content_types.model": f["model"]}}
++                )
++            if len(must_terms) > 1:
++                nested_filters.append({"bool": {"must": must_terms}})
++            elif len(must_terms) == 1:
++                nested_filters.append(must_terms[0])
++        if nested_filters:
++            body["query"]["bool"]["filter"] = [
++                {
++                    "nested": {
++                        "path": "content_types",
++                        "query": {
++                            "bool": {
++                                "should": nested_filters,
++                                "minimum_should_match": 1,
++                            }
++                        },
++                    }
++                }
++            ]
++
++    def _execute_search(self, body):
++        try:
++            response = self.client.search(body)
++            hits = response.get("hits", {})
++            total = hits.get("total", {})
++            if isinstance(total, dict):
++                total = total.get("value", 0)
++            results = [self._format_hit(hit) for hit in hits.get("hits", [])]
++            return {"results": results, "total": total}
++        except Exception:
++            logger.exception("Elasticsearch search failed")
++            return {"results": [], "total": 0}
++
++    @staticmethod
++    def _format_hit(hit):
++        source = hit.get("_source", {})
++        return {
++            "id": hit.get("_id"),
++            "name": source.get("name", ""),
++            "slug": source.get("slug", ""),
++            "usage_count": source.get("usage_count", 0),
++            "content_types": source.get("content_types", []),
++            "score": hit.get("_score"),
++            "highlight": hit.get("highlight", {}),
++        }
+\ No newline at end of file
+diff --git a/taggit/elasticsearch/signals.py b/taggit/elasticsearch/signals.py
+new file mode 100644
+index 0000000..5b9868d
+--- /dev/null
++++ b/taggit/elasticsearch/signals.py
+@@ -0,0 +1,69 @@
++import logging
++
++from django.db.models.signals import m2m_changed, post_delete, post_save
++
++from taggit.models import Tag, TaggedItem
++
++from .client import ElasticsearchClient
++
++logger = logging.getLogger(__name__)
++
++
++def _should_sync():
++    return ElasticsearchClient.instance().enabled
++
++
++def tag_post_save(sender, instance, created, **kwargs):
++    if not _should_sync():
++        return
++    try:
++        client = ElasticsearchClient.instance()
++        doc = client.document_from_tag(instance)
++        doc_id = str(instance.pk)
++        if created:
++            client.index_document(doc_id, doc)
++        else:
++            client.update_document(doc_id, doc)
++    except Exception:
++        logger.exception("Failed to sync tag %s to Elasticsearch", instance.pk)
++
++
++def tag_post_delete(sender, instance, **kwargs):
++    if not _should_sync():
++        return
++    try:
++        client = ElasticsearchClient.instance()
++        client.delete_document(str(instance.pk))
++    except Exception:
++        logger.exception("Failed to delete tag %s from Elasticsearch", instance.pk)
++
++
++def tagged_item_changed(sender, instance, action, **kwargs):
++    if not _should_sync():
++        return
++    if action not in ("post_add", "post_remove", "post_clear"):
++        return
++    try:
++        client = ElasticsearchClient.instance()
++        tag_ids = kwargs.get("pk_set")
++        if tag_ids:
++            for tag_id in tag_ids:
++                try:
++                    tag = Tag.objects.get(pk=tag_id)
++                    doc = client.document_from_tag(tag)
++                    client.update_document(str(tag_id), doc)
++                except Tag.DoesNotExist:
++                    client.delete_document(str(tag_id))
++    except Exception:
++        logger.exception("Failed to sync tagged items change to Elasticsearch")
++
++
++def register_signals():
++    post_save.connect(tag_post_save, sender=Tag, dispatch_uid="taggit_es_tag_save")
++    post_delete.connect(tag_post_delete, sender=Tag, dispatch_uid="taggit_es_tag_delete")
++    m2m_changed.connect(
++        tagged_item_changed,
++        sender=TaggedItem,
++        dispatch_uid="taggit_es_tagged_item_change",
++    )
++    logger.info("Elasticsearch signals registered for django-taggit.")
+\ No newline at end of file
+diff --git a/taggit/elasticsearch/synonyms.txt b/taggit/elasticsearch/synonyms.txt
+new file mode 100644
+index 0000000..45e7169
+--- /dev/null
++++ b/taggit/elasticsearch/synonyms.txt
+@@ -0,0 +1,10 @@
++django, python web framework
++js, javascript, ecmascript
++ai, artificial intelligence, machine learning, ml, deep learning, nlp
++db, database, sql, nosql
++api, rest, restful, webhook
++css, stylesheet, style
++ui, user interface, frontend
++ux, user experience, usability
++devops, ci/cd, deployment, infrastructure
++testing, unit test, integration test, qa
+\ No newline at end of file
