@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import MultipleObjectsReturned
+from django.core.paginator import Paginator
 from django.db import models, router
 from django.db.models import signals
 from django.db.models.fields.related import (
@@ -22,8 +23,10 @@ from taggit.forms import TagField
 from taggit.models import (
     CommonGenericTaggedItemBase,
     GenericUUIDTaggedItemBase,
+    TagHistory,
     TaggedItem,
 )
+from taggit.signals import get_tag_history_options, tag_history_changed, tag_history_context
 from taggit.utils import require_instance_manager
 
 
@@ -163,6 +166,63 @@ class _TaggableManager(models.Manager):
         if prefetch_cache:
             prefetch_cache.pop(self.prefetch_cache_name, None)
 
+    def _history_suppressed(self):
+        return get_tag_history_options().get("suppress", False)
+
+    def _current_tags(self, using):
+        return list(
+            self.through.tags_for(self.model, self.instance)
+            .using(using)
+            .order_by("name", "pk")
+        )
+
+    def _serialize_tag(self, tag):
+        data = {"id": str(tag.pk), "name": tag.name}
+        if hasattr(tag, "slug"):
+            data["slug"] = tag.slug
+        return data
+
+    def _serialize_tags(self, tags):
+        seen_ids = set()
+        serialized = []
+        for tag in sorted(tags, key=lambda value: (value.name, str(value.pk))):
+            tag_data = self._serialize_tag(tag)
+            if tag_data["id"] in seen_ids:
+                continue
+            seen_ids.add(tag_data["id"])
+            serialized.append(tag_data)
+        return serialized
+
+    def _snapshot_to_tag_model_instances(self, snapshot, using):
+        tag_model = self.through.tag_model()
+        pk_field = tag_model._meta.pk
+        tag_ids = [pk_field.to_python(item["id"]) for item in snapshot]
+        tags_by_id = tag_model._default_manager.using(using).in_bulk(tag_ids)
+        return [tags_by_id[tag_id] for tag_id in tag_ids if tag_id in tags_by_id]
+
+    def _diff_snapshots(self, left, right):
+        left_ids = {item["id"] for item in left}
+        right_ids = {item["id"] for item in right}
+        return {
+            "added": [item for item in right if item["id"] not in left_ids],
+            "removed": [item for item in left if item["id"] not in right_ids],
+        }
+
+    def _emit_history(self, *, action, affected_tags, tags_before, tags_after, using):
+        if self._history_suppressed() or tags_before == tags_after:
+            return
+
+        tag_history_changed.send(
+            sender=self.through,
+            action=action,
+            instance=self.instance,
+            manager=self,
+            affected_tags=affected_tags,
+            tags_before=tags_before,
+            tags_after=tags_after,
+            using=using,
+        )
+
     @require_instance_manager
     def add(self, *tags, through_defaults=None, tag_kwargs=None, **kwargs):
         self._remove_prefetched_objects()
@@ -170,18 +230,12 @@ class _TaggableManager(models.Manager):
             tag_kwargs = {}
         db = router.db_for_write(self.through, instance=self.instance)
 
+        current_tags = self._current_tags(db)
+        current_tag_ids = {tag.pk for tag in current_tags}
+        tags_before = self._serialize_tags(current_tags)
         tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
-        new_ids = {t.pk for t in tag_objs}
-
-        # NOTE: can we hardcode 'tag_id' here or should the column name be got
-        # dynamically from somewhere?
-        vals = (
-            self.through._default_manager.using(db)
-            .values_list("tag_id", flat=True)
-            .filter(**self._lookup_kwargs())
-        )
-
-        new_ids = new_ids - set(vals)
+        added_tags = [tag for tag in tag_objs if tag.pk not in current_tag_ids]
+        new_ids = {tag.pk for tag in added_tags}
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -193,9 +247,15 @@ class _TaggableManager(models.Manager):
             using=db,
         )
 
-        for tag in tag_objs:
-            self.through._default_manager.using(db).get_or_create(
-                tag=tag, **self._lookup_kwargs(), defaults=through_defaults
+        if added_tags:
+            through_defaults = through_defaults or {}
+            lookup_kwargs = self._lookup_kwargs()
+            self.through._default_manager.using(db).bulk_create(
+                [
+                    self.through(tag=tag, **lookup_kwargs, **through_defaults)
+                    for tag in added_tags
+                ],
+                ignore_conflicts=True,
             )
 
         signals.m2m_changed.send(
@@ -205,6 +265,14 @@ class _TaggableManager(models.Manager):
             reverse=False,
             model=self.through.tag_model(),
             pk_set=new_ids,
+            using=db,
+        )
+
+        self._emit_history(
+            action=TagHistory.ACTION_ADDED,
+            affected_tags=self._serialize_tags(added_tags),
+            tags_before=tags_before,
+            tags_after=self._serialize_tags(current_tags + added_tags),
             using=db,
         )
 
@@ -315,30 +383,31 @@ class _TaggableManager(models.Manager):
 
         clear = kwargs.pop("clear", False)
         tag_kwargs = kwargs.pop("tag_kwargs", {})
+        current_tags = self._current_tags(db)
+        tags_before = self._serialize_tags(current_tags)
+        current_tag_ids = {tag.pk for tag in current_tags}
+        objs = self._to_tag_model_instances(tags, tag_kwargs)
+        new_tag_ids = {tag.pk for tag in objs}
+        add_objs = [tag for tag in objs if tag.pk not in current_tag_ids]
+        remove_objs = [tag for tag in current_tags if tag.pk not in new_tag_ids]
+        tags_after = self._serialize_tags(objs)
+        diff = self._diff_snapshots(tags_before, tags_after)
 
-        if clear:
-            self.clear()
-            self.add(*tags, **kwargs)
-        else:
-            # make sure we're working with a collection of a uniform type
-            objs = self._to_tag_model_instances(tags, tag_kwargs)
+        with tag_history_context(suppress=True):
+            if clear:
+                self.clear()
+                self.add(*objs, through_defaults=through_defaults, **kwargs)
+            else:
+                self.remove(*remove_objs)
+                self.add(*add_objs, through_defaults=through_defaults, **kwargs)
 
-            # get the existing tag strings
-            old_tag_strs = set(
-                self.through._default_manager.using(db)
-                .filter(**self._lookup_kwargs())
-                .values_list("tag__name", flat=True)
-            )
-
-            new_objs = []
-            for obj in objs:
-                if obj.name in old_tag_strs:
-                    old_tag_strs.remove(obj.name)
-                else:
-                    new_objs.append(obj)
-
-            self.remove(*old_tag_strs)
-            self.add(*new_objs, through_defaults=through_defaults, **kwargs)
+        self._emit_history(
+            action=TagHistory.ACTION_SET,
+            affected_tags=diff["added"] + diff["removed"],
+            tags_before=tags_before,
+            tags_after=tags_after,
+            using=db,
+        )
 
     @require_instance_manager
     def remove(self, *tags):
@@ -347,14 +416,36 @@ class _TaggableManager(models.Manager):
 
         self._remove_prefetched_objects()
         db = router.db_for_write(self.through, instance=self.instance)
+        current_tags = self._current_tags(db)
+        tags_before = self._serialize_tags(current_tags)
+        tag_names = {tag for tag in tags if isinstance(tag, str)}
+        tag_ids = {
+            tag.pk for tag in tags if isinstance(tag, self.through.tag_model())
+        }
+        invalid_tags = [
+            tag
+            for tag in tags
+            if not isinstance(tag, str) and not isinstance(tag, self.through.tag_model())
+        ]
+        if invalid_tags:
+            invalid_tag = invalid_tags[0]
+            raise ValueError(
+                "Cannot remove {} ({}). Expected {} or str.".format(
+                    invalid_tag,
+                    type(invalid_tag),
+                    type(self.through.tag_model()),
+                )
+            )
 
-        qs = (
-            self.through._default_manager.using(db)
-            .filter(**self._lookup_kwargs())
-            .filter(tag__name__in=tags)
-        )
-
-        old_ids = set(qs.values_list("tag_id", flat=True))
+        removed_tags = [
+            tag for tag in current_tags if tag.name in tag_names or tag.pk in tag_ids
+        ]
+        old_ids = {tag.pk for tag in removed_tags}
+        qs = self.through._default_manager.using(db).filter(**self._lookup_kwargs())
+        if old_ids:
+            qs = qs.filter(tag_id__in=old_ids)
+        else:
+            qs = qs.none()
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -376,10 +467,22 @@ class _TaggableManager(models.Manager):
             using=db,
         )
 
+        self._emit_history(
+            action=TagHistory.ACTION_REMOVED,
+            affected_tags=self._serialize_tags(removed_tags),
+            tags_before=tags_before,
+            tags_after=self._serialize_tags(
+                [tag for tag in current_tags if tag.pk not in old_ids]
+            ),
+            using=db,
+        )
+
     @require_instance_manager
     def clear(self):
         self._remove_prefetched_objects()
         db = router.db_for_write(self.through, instance=self.instance)
+        current_tags = self._current_tags(db)
+        tags_before = self._serialize_tags(current_tags)
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -402,6 +505,67 @@ class _TaggableManager(models.Manager):
             pk_set=None,
             using=db,
         )
+
+        self._emit_history(
+            action=TagHistory.ACTION_CLEARED,
+            affected_tags=tags_before,
+            tags_before=tags_before,
+            tags_after=[],
+            using=db,
+        )
+
+    @require_instance_manager
+    def history(self, *, page=None, per_page=50, start=None, end=None):
+        db = router.db_for_read(TagHistory, instance=self.instance)
+        queryset = TagHistory.objects.using(db).for_instance(self.instance)
+        queryset = queryset.within_range(start=start, end=end)
+        if page is None:
+            return queryset
+        return Paginator(queryset, per_page).get_page(page)
+
+    @require_instance_manager
+    def undo(self, step=1):
+        if step < 1:
+            raise ValueError("step must be greater than or equal to 1")
+
+        histories = list(self.history()[:step])
+        if len(histories) < step:
+            raise ValueError("Cannot undo more tag history entries than exist")
+
+        db = router.db_for_write(self.through, instance=self.instance)
+        current_snapshot = self._serialize_tags(self._current_tags(db))
+        target_snapshot = histories[-1].tags_before
+        target_tags = self._snapshot_to_tag_model_instances(target_snapshot, db)
+        diff = self._diff_snapshots(current_snapshot, target_snapshot)
+
+        with tag_history_context(suppress=True):
+            self.set(target_tags)
+
+        self._emit_history(
+            action=TagHistory.ACTION_UNDO,
+            affected_tags=diff["added"] + diff["removed"],
+            tags_before=current_snapshot,
+            tags_after=target_snapshot,
+            using=db,
+        )
+        return self.get_queryset()
+
+    @require_instance_manager
+    def diff(self, history_id1, history_id2):
+        queryset = self.history().filter(pk__in=[history_id1, history_id2])
+        histories = {history.pk: history for history in queryset}
+        if history_id1 not in histories or history_id2 not in histories:
+            raise TagHistory.DoesNotExist("One or more tag history entries do not exist")
+
+        history1 = histories[history_id1]
+        history2 = histories[history_id2]
+        diff = self._diff_snapshots(history1.tags_after, history2.tags_after)
+        return {
+            "from_history_id": history_id1,
+            "to_history_id": history_id2,
+            "added": diff["added"],
+            "removed": diff["removed"],
+        }
 
     def most_common(self, min_count=None, extra_filters=None):
         queryset = (

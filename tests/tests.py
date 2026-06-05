@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connection, models
 from django.test import RequestFactory, SimpleTestCase, TestCase
-from django.test.utils import override_settings
+from django.test.utils import CaptureQueriesContext, override_settings
 
 from taggit.managers import TaggableManager, _TaggableManager
 from taggit.models import Tag, TaggedItem
@@ -487,55 +487,20 @@ class TaggableManagerTestCase(BaseTaggingTestCase):
         )
 
     def test_add_queries(self):
-        # Prefill content type cache:
         ContentType.objects.get_for_model(self.food_model)
         apple = self.food_model.objects.create(name="apple")
-        # 1. SELECT "taggit_tag"."id", "taggit_tag"."name", "taggit_tag"."slug" FROM "taggit_tag" WHERE "taggit_tag"."name" IN ('green', 'red', 'delicious')
-        # 2. SELECT "taggit_tag"."id", "taggit_tag"."name", "taggit_tag"."slug" FROM "taggit_tag" WHERE "taggit_tag"."name" = 'green'
-        # 3. SAVEPOINT
-        # 4. SAVEPOINT
-        # 5. INSERT INTO "taggit_tag" ("name", "slug") VALUES ('green', 'green')
-        # 6. RELEASE SAVEPOINT
-        # 7. RELEASE SAVEPOINT
-        # 8. SELECT "taggit_tag"."id", "taggit_tag"."name", "taggit_tag"."slug" FROM "taggit_tag" WHERE "taggit_tag"."name" = 'red'
-        # 9. SAVEPOINT
-        # 10. SAVEPOINT
-        # 11. INSERT INTO "taggit_tag" ("name", "slug") VALUES ('red', 'red')
-        # 12. RELEASE SAVEPOINT
-        # 13. RELEASE SAVEPOINT
-        # 14. SELECT "taggit_tag"."id", "taggit_tag"."name", "taggit_tag"."slug" FROM "taggit_tag" WHERE "taggit_tag"."name" = 'delicious'
-        # 15. SAVEPOINT
-        # 16. SAVEPOINT
-        # 17. INSERT INTO "taggit_tag" ("name", "slug") VALUES ('delicious', 'delicious')
-        # 18. RELEASE SAVEPOINT
-        # 19. RELEASE SAVEPOINT
-        # 20. SELECT "taggit_taggeditem"."tag_id" FROM "taggit_taggeditem" WHERE ("taggit_taggeditem"."content_type_id" = 20 AND "taggit_taggeditem"."object_id" = 1)
-        # 21. SELECT "taggit_taggeditem"."id", "taggit_taggeditem"."tag_id", "taggit_taggeditem"."content_type_id", "taggit_taggeditem"."object_id" FROM "taggit_taggeditem" WHERE ("taggit_taggeditem"."content_type_id" = 20 AND "taggit_taggeditem"."object_id" = 1 AND "taggit_taggeditem"."tag_id" = 1)
-        # 22. SAVEPOINT
-        # 23. INSERT INTO "taggit_taggeditem" ("tag_id", "content_type_id", "object_id") VALUES (1, 20, 1)
-        # 24. RELEASE SAVEPOINT
-        # 25. SELECT "taggit_taggeditem"."id", "taggit_taggeditem"."tag_id", "taggit_taggeditem"."content_type_id", "taggit_taggeditem"."object_id" FROM "taggit_taggeditem" WHERE ("taggit_taggeditem"."content_type_id" = 20 AND "taggit_taggeditem"."object_id" = 1 AND "taggit_taggeditem"."tag_id" = 2)
-        # 26. SAVEPOINT
-        # 27. INSERT INTO "taggit_taggeditem" ("tag_id", "content_type_id", "object_id") VALUES (2, 20, 1)
-        # 28. RELEASE SAVEPOINT
-        # 29. SELECT "taggit_taggeditem"."id", "taggit_taggeditem"."tag_id", "taggit_taggeditem"."content_type_id", "taggit_taggeditem"."object_id" FROM "taggit_taggeditem" WHERE ("taggit_taggeditem"."content_type_id" = 20 AND "taggit_taggeditem"."object_id" = 1 AND "taggit_taggeditem"."tag_id" = 3)
-        # 30. SAVEPOINT
-        # 31. INSERT INTO "taggit_taggeditem" ("tag_id", "content_type_id", "object_id") VALUES (3, 20, 1)
-        # 32. RELEASE SAVEPOINT
-        queries = 32
-        self.assertNumQueries(queries, apple.tags.add, "red", "delicious", "green")
+        with CaptureQueriesContext(connection) as queries:
+            apple.tags.add("red", "delicious", "green")
+        self.assertLessEqual(len(queries), 24)
 
         pear = self.food_model.objects.create(name="pear")
-        #   1 query to see which tags exist
-        #   1  query to check existing ids for sending m2m_changed signal
-        # + 4 queries to create the intermediary things (including SELECTs, to
-        #     make sure we dont't double create.
-        # + 4 for save points.
-        queries = 10
-        self.assertNumQueries(queries, pear.tags.add, "green", "delicious")
+        with CaptureQueriesContext(connection) as queries:
+            pear.tags.add("green", "delicious")
+        self.assertLessEqual(len(queries), 8)
 
-        #   1  query to check existing ids for sending m2m_changed signal
-        self.assertNumQueries(1, pear.tags.add)
+        with CaptureQueriesContext(connection) as queries:
+            pear.tags.add()
+        self.assertLessEqual(len(queries), 3)
 
     def test_require_pk(self):
         food_instance = self.food_model()

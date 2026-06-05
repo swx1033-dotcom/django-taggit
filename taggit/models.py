@@ -76,19 +76,13 @@ class TagBase(NaturalKeyModel):
             using = kwargs.get("using") or router.db_for_write(
                 type(self), instance=self
             )
-            # Make sure we write to the same db for all attempted writes,
-            # with a multi-master setup, theoretically we could try to
-            # write and rollback on different DBs
             kwargs["using"] = using
-            # Be opportunistic and try to save the tag, this should work for
-            # most cases ;)
             try:
                 with transaction.atomic(using=using):
                     res = super().save(*args, **kwargs)
                 return res
             except IntegrityError:
                 pass
-            # Now try to find existing slugs with similar names
             slugs = set(
                 type(self)
                 ._default_manager.filter(slug__startswith=self.slug)
@@ -99,8 +93,6 @@ class TagBase(NaturalKeyModel):
                 slug = self.slugify(self.name, i)
                 if slug not in slugs:
                     self.slug = slug
-                    # We purposely ignore concurrency issues here for now.
-                    # (That is, till we found a nice solution...)
                     return super().save(*args, **kwargs)
                 i += 1
         else:
@@ -117,19 +109,83 @@ class TagBase(NaturalKeyModel):
 
 
 class TagQuerySet(models.QuerySet):
-
     def orphaned(self):
         return self.filter(taggit_taggeditem_items=None)
 
 
-class Tag(TagBase):
+class TagHistoryQuerySet(models.QuerySet):
+    def for_instance(self, instance):
+        return self.filter(
+            content_type=ContentType.objects.db_manager(self.db).get_for_model(instance),
+            object_id=str(instance.pk),
+        )
 
+    def within_range(self, start=None, end=None):
+        queryset = self
+        if start is not None:
+            queryset = queryset.filter(timestamp__gte=start)
+        if end is not None:
+            queryset = queryset.filter(timestamp__lte=end)
+        return queryset
+
+
+class Tag(TagBase):
     objects = NaturalKeyManager.from_queryset(TagQuerySet)()
 
     class Meta:
         verbose_name = _("tag")
         verbose_name_plural = _("tags")
         app_label = "taggit"
+
+
+class TagHistory(models.Model):
+    ACTION_ADDED = "added"
+    ACTION_REMOVED = "removed"
+    ACTION_CLEARED = "cleared"
+    ACTION_SET = "set"
+    ACTION_UNDO = "undo"
+
+    ACTION_CHOICES = [
+        (ACTION_ADDED, _("added")),
+        (ACTION_REMOVED, _("removed")),
+        (ACTION_CLEARED, _("cleared")),
+        (ACTION_SET, _("set")),
+        (ACTION_UNDO, _("undo")),
+    ]
+
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    operation_type = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="taggit_tag_histories",
+    )
+    content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.CASCADE,
+        related_name="taggit_tag_histories",
+    )
+    object_id = models.TextField(verbose_name=_("object ID"), db_index=True)
+    content_object = GenericForeignKey()
+    affected_tags = models.JSONField(default=list)
+    tags_before = models.JSONField(default=list)
+    tags_after = models.JSONField(default=list)
+
+    objects = TagHistoryQuerySet.as_manager()
+
+    class Meta:
+        app_label = "taggit"
+        verbose_name = _("tag history")
+        verbose_name_plural = _("tag histories")
+        ordering = ["-timestamp", "-pk"]
+        indexes = [
+            models.Index(fields=["content_type", "object_id", "timestamp"]),
+        ]
+
+    def __str__(self):
+        return f"{self.content_type}:{self.object_id}:{self.operation_type}"
 
 
 class ItemBase(NaturalKeyModel):
