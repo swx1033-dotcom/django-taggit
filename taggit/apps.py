@@ -6,3 +6,9 @@ class TaggitAppConfig(BaseConfig):
     name = "taggit"
     verbose_name = _("Taggit")
     default_auto_field = "django.db.models.AutoField"
+
+    def ready(self):
+        try:
+            import taggit.signals  # noqa
+        except ImportError:
+            pass
