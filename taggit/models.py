@@ -7,6 +7,28 @@ from django.utils.translation import gettext
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import pgettext_lazy
 
+class TagHistory(models.Model):
+    ACTION_CHOICES = (
+        ('added', 'Added'),
+        ('removed', 'Removed'),
+        ('cleared', 'Cleared'),
+        ('set', 'Set'),
+        ('undo', 'Undo'),
+    )
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    action = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    
+    content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE)
+    object_id = models.CharField(max_length=255, db_index=True)
+    content_object = GenericForeignKey('content_type', 'object_id')
+    
+    tags = models.JSONField(default=list)
+
+    class Meta:
+        app_label = "taggit"
+        ordering = ['-timestamp', '-id']
+
 try:
     from unidecode import unidecode
 

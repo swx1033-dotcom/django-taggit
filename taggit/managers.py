@@ -25,6 +25,7 @@ from taggit.models import (
     TaggedItem,
 )
 from taggit.utils import require_instance_manager
+from taggit.signals import tags_changed
 
 
 class ExtraJoinRestriction:
@@ -208,6 +209,14 @@ class _TaggableManager(models.Manager):
             using=db,
         )
 
+        if not getattr(self, '_in_set', False) and tag_objs:
+            tags_changed.send(
+                sender=self.through,
+                action="added",
+                instance=self.instance,
+                tags=[t.name for t in tag_objs],
+            )
+
     def _to_tag_model_instances(self, tags, tag_kwargs):
         """
         Takes an iterable containing either strings, tag objects, or a mixture
@@ -315,30 +324,42 @@ class _TaggableManager(models.Manager):
 
         clear = kwargs.pop("clear", False)
         tag_kwargs = kwargs.pop("tag_kwargs", {})
+        
+        self._in_set = True
 
-        if clear:
-            self.clear()
-            self.add(*tags, **kwargs)
-        else:
-            # make sure we're working with a collection of a uniform type
-            objs = self._to_tag_model_instances(tags, tag_kwargs)
+        try:
+            if clear:
+                self.clear()
+                self.add(*tags, **kwargs)
+            else:
+                # make sure we're working with a collection of a uniform type
+                objs = self._to_tag_model_instances(tags, tag_kwargs)
 
-            # get the existing tag strings
-            old_tag_strs = set(
-                self.through._default_manager.using(db)
-                .filter(**self._lookup_kwargs())
-                .values_list("tag__name", flat=True)
-            )
+                # get the existing tag strings
+                old_tag_strs = set(
+                    self.through._default_manager.using(db)
+                    .filter(**self._lookup_kwargs())
+                    .values_list("tag__name", flat=True)
+                )
 
-            new_objs = []
-            for obj in objs:
-                if obj.name in old_tag_strs:
-                    old_tag_strs.remove(obj.name)
-                else:
-                    new_objs.append(obj)
+                new_objs = []
+                for obj in objs:
+                    if obj.name in old_tag_strs:
+                        old_tag_strs.remove(obj.name)
+                    else:
+                        new_objs.append(obj)
 
-            self.remove(*old_tag_strs)
-            self.add(*new_objs, through_defaults=through_defaults, **kwargs)
+                self.remove(*old_tag_strs)
+                self.add(*new_objs, through_defaults=through_defaults, **kwargs)
+        finally:
+            self._in_set = False
+
+        tags_changed.send(
+            sender=self.through,
+            action="set",
+            instance=self.instance,
+            tags=[t.name if hasattr(t, 'name') else str(t) for t in tags],
+        )
 
     @require_instance_manager
     def remove(self, *tags):
@@ -376,6 +397,14 @@ class _TaggableManager(models.Manager):
             using=db,
         )
 
+        if not getattr(self, '_in_set', False) and tags:
+            tags_changed.send(
+                sender=self.through,
+                action="removed",
+                instance=self.instance,
+                tags=list(tags),
+            )
+
     @require_instance_manager
     def clear(self):
         self._remove_prefetched_objects()
@@ -403,6 +432,14 @@ class _TaggableManager(models.Manager):
             using=db,
         )
 
+        if not getattr(self, '_in_set', False):
+            tags_changed.send(
+                sender=self.through,
+                action="cleared",
+                instance=self.instance,
+                tags=[],
+            )
+
     def most_common(self, min_count=None, extra_filters=None):
         queryset = (
             self.get_queryset(extra_filters)
@@ -415,7 +452,112 @@ class _TaggableManager(models.Manager):
         return queryset
 
     @require_instance_manager
-    def similar_objects(self):
+    def history(self, start_time=None, end_time=None):
+        from taggit.models import TagHistory
+        from django.contrib.contenttypes.models import ContentType
+        ct = ContentType.objects.get_for_model(self.instance)
+        qs = TagHistory.objects.filter(content_type=ct, object_id=str(self.instance.pk))
+        if start_time:
+            qs = qs.filter(timestamp__gte=start_time)
+        if end_time:
+            qs = qs.filter(timestamp__lte=end_time)
+        return qs
+
+    @require_instance_manager
+    def undo(self, step=1):
+        from taggit.models import TagHistory
+        from django.contrib.contenttypes.models import ContentType
+        ct = ContentType.objects.get_for_model(self.instance)
+        histories = list(TagHistory.objects.filter(content_type=ct, object_id=str(self.instance.pk))[:step])
+        if not histories:
+            return
+        
+        # We need to compute the state before the target history.
+        # But wait, it's easier to just compute the full state from the beginning,
+        # or we just apply inverse actions.
+        # Actually, `set` action just sets tags. To undo a `set`, we need to know what tags were there before.
+        # But `TagHistory` only stores the tags affected. For `set`, it stores the *new* tags.
+        # If we undo a `set`, we need to know what was the previous state.
+        # The easiest way to get the state N steps ago is to compute it from history!
+        
+        # Let's compute the state N steps ago:
+        target_history_idx = min(step, len(histories))
+        # The state we want is right before histories[target_history_idx - 1]
+        target_history = histories[target_history_idx - 1]
+        
+        # Calculate state at target_timestamp - epsilon
+        all_histories = TagHistory.objects.filter(
+            content_type=ct, 
+            object_id=str(self.instance.pk),
+            id__lt=target_history.id
+        ).order_by('timestamp', 'id')
+        
+        current_tags = set()
+        for h in all_histories:
+            if h.action == 'added':
+                current_tags.update(h.tags)
+            elif h.action == 'removed':
+                current_tags.difference_update(h.tags)
+            elif h.action == 'cleared':
+                current_tags.clear()
+            elif h.action == 'set':
+                current_tags = set(h.tags)
+            elif h.action == 'undo':
+                current_tags = set(h.tags)
+                
+        # Now we apply this state. We use _skip_signal or emit a new 'undo' action.
+        self._in_set = True
+        try:
+            self.clear()
+            if current_tags:
+                self.add(*current_tags)
+        finally:
+            self._in_set = False
+            
+        tags_changed.send(
+            sender=self.through,
+            action="undo",
+            instance=self.instance,
+            tags=list(current_tags),
+        )
+
+    @require_instance_manager
+    def diff(self, history_id1, history_id2):
+        from taggit.models import TagHistory
+        from django.contrib.contenttypes.models import ContentType
+        ct = ContentType.objects.get_for_model(self.instance)
+        
+        def get_state(history_id):
+            try:
+                target_h = TagHistory.objects.get(id=history_id)
+            except TagHistory.DoesNotExist:
+                return set()
+                
+            all_histories = TagHistory.objects.filter(
+                content_type=ct, 
+                object_id=str(self.instance.pk),
+                id__lte=target_h.id
+            ).order_by('timestamp', 'id')
+            
+            tags = set()
+            for h in all_histories:
+                if h.action == 'added':
+                    tags.update(h.tags)
+                elif h.action == 'removed':
+                    tags.difference_update(h.tags)
+                elif h.action == 'cleared':
+                    tags.clear()
+                elif h.action == 'set' or h.action == 'undo':
+                    tags = set(h.tags)
+            return tags
+            
+        state1 = get_state(history_id1)
+        state2 = get_state(history_id2)
+        
+        return {
+            'added': list(state2 - state1),
+            'removed': list(state1 - state2)
+        }
         lookup_kwargs = self._lookup_kwargs()
         lookup_keys = sorted(lookup_kwargs)
         qs = self.through.objects.values(*lookup_kwargs.keys())
