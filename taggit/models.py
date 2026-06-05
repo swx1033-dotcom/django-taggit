@@ -76,19 +76,13 @@ class TagBase(NaturalKeyModel):
             using = kwargs.get("using") or router.db_for_write(
                 type(self), instance=self
             )
-            # Make sure we write to the same db for all attempted writes,
-            # with a multi-master setup, theoretically we could try to
-            # write and rollback on different DBs
             kwargs["using"] = using
-            # Be opportunistic and try to save the tag, this should work for
-            # most cases ;)
             try:
                 with transaction.atomic(using=using):
                     res = super().save(*args, **kwargs)
                 return res
             except IntegrityError:
                 pass
-            # Now try to find existing slugs with similar names
             slugs = set(
                 type(self)
                 ._default_manager.filter(slug__startswith=self.slug)
@@ -99,8 +93,6 @@ class TagBase(NaturalKeyModel):
                 slug = self.slugify(self.name, i)
                 if slug not in slugs:
                     self.slug = slug
-                    # We purposely ignore concurrency issues here for now.
-                    # (That is, till we found a nice solution...)
                     return super().save(*args, **kwargs)
                 i += 1
         else:
@@ -115,15 +107,52 @@ class TagBase(NaturalKeyModel):
             slug += "_%d" % i
         return slug
 
+    @classmethod
+    def search(cls, query, limit=20, tenant_key=None, content_type=None):
+        from taggit.elasticsearch import get_search_backend
+
+        return get_search_backend().search_tags(
+            query=query,
+            tag_model=cls,
+            limit=limit,
+            tenant_key=tenant_key,
+            content_type=content_type,
+        )
+
+    @classmethod
+    def recommend_from_text(cls, text, limit=10, tenant_key=None, content_type=None):
+        from taggit.elasticsearch import get_search_backend
+
+        return get_search_backend().recommend_tags(
+            text=text,
+            tag_model=cls,
+            limit=limit,
+            tenant_key=tenant_key,
+            content_type=content_type,
+        )
+
+    def similar_tags(self, limit=10):
+        from taggit.elasticsearch import get_search_backend
+
+        return get_search_backend().similar_tags(self, limit=limit)
+
+    def index_to_search(self, refresh=False):
+        from taggit.elasticsearch import get_search_backend
+
+        return get_search_backend().index_tag(self, refresh=refresh)
+
+    def remove_from_search(self, refresh=False):
+        from taggit.elasticsearch import get_search_backend
+
+        return get_search_backend().delete_tag(self, refresh=refresh)
+
 
 class TagQuerySet(models.QuerySet):
-
     def orphaned(self):
         return self.filter(taggit_taggeditem_items=None)
 
 
 class Tag(TagBase):
-
     objects = NaturalKeyManager.from_queryset(TagQuerySet)()
 
     class Meta:

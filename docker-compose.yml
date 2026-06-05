@@ -1,0 +1,52 @@
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.14.3
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/django/Dockerfile
+    working_dir: /app
+    command: >
+      sh -c "
+      python sample_taggit/manage.py migrate &&
+      python sample_taggit/manage.py rebuild_index --batch-size 200 &&
+      python sample_taggit/manage.py runserver 0.0.0.0:8000
+      "
+    environment:
+      DJANGO_SETTINGS_MODULE: sample_taggit.settings
+      PYTHONPATH: /app:/app/sample_taggit
+      TAGGIT_ES_ENABLED: "1"
+      TAGGIT_ES_URL: http://elasticsearch:9200
+      TAGGIT_ES_INDEX_ALIAS: taggit-tags
+      TAGGIT_ES_INDEX_STRATEGY: shared
+      TAGGIT_ES_BULK_BATCH_SIZE: "200"
+      TAGGIT_ES_SYNONYMS: |
+        ai,artificial intelligence
+        ml,machine learning
+        sci-fi,science fiction
+        novel,fiction book
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+volumes:
+  elasticsearch-data:

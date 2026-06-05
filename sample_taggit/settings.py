@@ -13,23 +13,13 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 import os
 from pathlib import Path
 
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+SECRET_KEY = "django-insecure-1$#3+wir_0n0&d#_f$35%b-fb_!f(8vzh8*a2x%ih*+j6#gih_"
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/5.0/howto/deployment/checklist/
-
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = "django-insecure-1$#3+wir_0n0&d#_f$35%b-fb_!f(8vzh8*a2x%ih*+j6*gih_"
-
-# SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
 ALLOWED_HOSTS = []
-
-
-# Application definition
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -72,20 +62,12 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "sample_taggit.wsgi.application"
 
-
-# Database
-# https://docs.djangoproject.com/en/5.0/ref/settings/#databases
-
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
     }
 }
-
-
-# Password validation
-# https://docs.djangoproject.com/en/5.0/ref/settings/#auth-password-validators
 
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -102,10 +84,6 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
-
-# Internationalization
-# https://docs.djangoproject.com/en/5.0/topics/i18n/
-
 LANGUAGE_CODE = "en-us"
 
 TIME_ZONE = "UTC"
@@ -114,13 +92,26 @@ USE_I18N = True
 
 USE_TZ = True
 
-
-# Static files (CSS, JavaScript, Images)
-# https://docs.djangoproject.com/en/5.0/howto/static-files/
-
 STATIC_URL = "static/"
 
-# Default primary key field type
-# https://docs.djangoproject.com/en/5.0/ref/settings/#default-auto-field
-
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+TAGGIT_ES_ENABLED = os.getenv("TAGGIT_ES_ENABLED", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+TAGGIT_ES_URL = os.getenv("TAGGIT_ES_URL", "http://elasticsearch:9200")
+TAGGIT_ES_INDEX_ALIAS = os.getenv("TAGGIT_ES_INDEX_ALIAS", "taggit-tags")
+TAGGIT_ES_INDEX_STRATEGY = os.getenv("TAGGIT_ES_INDEX_STRATEGY", "shared")
+TAGGIT_ES_BULK_BATCH_SIZE = int(os.getenv("TAGGIT_ES_BULK_BATCH_SIZE", "500"))
+TAGGIT_ES_TENANT_FIELD = os.getenv("TAGGIT_ES_TENANT_FIELD", "") or None
+TAGGIT_ES_SYNONYMS = [
+    synonym.strip()
+    for synonym in os.getenv(
+        "TAGGIT_ES_SYNONYMS",
+        "ai,artificial intelligence\nml,machine learning\nbook,volume",
+    ).splitlines()
+    if synonym.strip()
+]
