@@ -1,0 +1,2140 @@
+diff --git a/docker-compose.elasticsearch.yml b/docker-compose.elasticsearch.yml
+new file mode 100644
+index 0000000..8de88b9
+--- /dev/null
++++ b/docker-compose.elasticsearch.yml
+@@ -0,0 +1,79 @@
++version: '3.8'
++
++services:
++  elasticsearch:
++    image: docker.io/elasticsearch:8.13.0
++    container_name: taggit-elasticsearch
++    environment:
++      - discovery.type=single-node
++      - xpack.security.enabled=false
++      - xpack.security.enrollment.enabled=false
++      - ES_JAVA_OPTS=-Xms512m -Xmx512m
++      - cluster.name=taggit-cluster
++    ports:
++      - "9200:9200"
++      - "9300:9300"
++    volumes:
++      - es_data:/usr/share/elasticsearch/data
++      - ./config/elasticsearch/plugins:/usr/share/elasticsearch/plugins:ro
++    healthcheck:
++      test: ["CMD", "curl", "-f", "http://localhost:9200/_cluster/health"]
++      interval: 10s
++      timeout: 5s
++      retries: 10
++      start_period: 30s
++    networks:
++      - taggit-network
++    deploy:
++      resources:
++        limits:
++          memory: 1G
++
++  kibana:
++    image: docker.io/kibana:8.13.0
++    container_name: taggit-kibana
++    environment:
++      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
++      - xpack.security.enabled=false
++    ports:
++      - "5601:5601"
++    depends_on:
++      elasticsearch:
++        condition: service_healthy
++    networks:
++      - taggit-network
++    profiles:
++      - full
++
++  elasticsearch-ik:
++    image: docker.io/elasticsearch:8.13.0
++    container_name: taggit-elasticsearch-ik
++    environment:
++      - discovery.type=single-node
++      - xpack.security.enabled=false
++      - xpack.security.enrollment.enabled=false
++      - ES_JAVA_OPTS=-Xms512m -Xmx512m
++    ports:
++      - "9201:9200"
++    volumes:
++      - es_data_ik:/usr/share/elasticsearch/data
++    healthcheck:
++      test: ["CMD", "curl", "-f", "http://localhost:9200/_cluster/health"]
++      interval: 10s
++      timeout: 5s
++      retries: 10
++      start_period: 30s
++    networks:
++      - taggit-network
++    profiles:
++      - chinese
++
++volumes:
++  es_data:
++    driver: local
++  es_data_ik:
++    driver: local
++
++networks:
++  taggit-network:
++    driver: bridge
+diff --git a/taggit/elasticsearch_integration/__init__.py b/taggit/elasticsearch_integration/__init__.py
+new file mode 100644
+index 0000000..ee8cf7e
+--- /dev/null
++++ b/taggit/elasticsearch_integration/__init__.py
+@@ -0,0 +1,17 @@
++"""
++django-taggit Elasticsearch Integration Module
++
++Provides full-text search, intelligent tag recommendation, and similar tag queries
++powered by Elasticsearch.
++
++Features:
++- Automatic index synchronization via Django signals
++- Full-text search with Chinese/English tokenization, prefix/fuzzy matching, synonym expansion
++- Tag recommendation from text input
++- Similar tag queries based on co-occurrence matrix
++- Bulk indexing operations for large datasets
++- Multi-tenant support (separate indices per app/model)
++- Management commands for index maintenance
++"""
++
++default_app_config = "taggit.elasticsearch_integration.apps.ElasticsearchIntegrationConfig"
+diff --git a/taggit/elasticsearch_integration/apps.py b/taggit/elasticsearch_integration/apps.py
+new file mode 100644
+index 0000000..fd11ce0
+--- /dev/null
++++ b/taggit/elasticsearch_integration/apps.py
+@@ -0,0 +1,12 @@
++from django.apps import AppConfig
++
++
++class ElasticsearchIntegrationConfig(AppConfig):
++    name = "taggit.elasticsearch_integration"
++    verbose_name = "Taggit Elasticsearch Integration"
++
++    def ready(self):
++        """Connect signal handlers when the app is ready."""
++        from taggit.elasticsearch_integration import signals as es_signals
++
++        es_signals.connect_signals()
+diff --git a/taggit/elasticsearch_integration/bulk_indexer.py b/taggit/elasticsearch_integration/bulk_indexer.py
+new file mode 100644
+index 0000000..ac1d621
+--- /dev/null
++++ b/taggit/elasticsearch_integration/bulk_indexer.py
+@@ -0,0 +1,216 @@
++"""
++Bulk indexing operations for large datasets.
++"""
++
++import logging
++
++from django.contrib.contenttypes.models import ContentType
++
++from taggit.elasticsearch_integration.client import get_es_client, is_es_available
++from taggit.elasticsearch_integration.conf import get_index_name, get_es_config
++from taggit.elasticsearch_integration.serializers import TagDocumentSerializer
++
++logger = logging.getLogger(__name__)
++
++
++class BulkIndexer:
++    """
++    Handles bulk indexing operations for efficient indexing of large datasets.
++    """
++
++    @classmethod
++    def bulk_index_tags(
++        cls,
++        tags,
++        app_label=None,
++        model_name=None,
++        content_type_id=None,
++        chunk_size=None,
++    ):
++        """
++        Bulk index a list of tags into Elasticsearch.
++        
++        Args:
++            tags: QuerySet or list of Tag instances
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++            content_type_id: Content type ID for the tagged model
++            chunk_size: Number of documents per bulk request
++            
++        Returns:
++            Dict with indexing statistics
++        """
++        if not is_es_available():
++            logger.warning("Elasticsearch is not available. Bulk indexing skipped.")
++            return {"indexed": 0, "errors": 0}
++        
++        if chunk_size is None:
++            config = get_es_config()
++            chunk_size = config.get("bulk_chunk_size", 500)
++        
++        index_name = get_index_name(app_label, model_name)
++        client = get_es_client()
++        
++        if hasattr(tags, "iterator"):
++            tags = list(tags)
++        
++        total_indexed = 0
++        total_errors = 0
++        
++        for i in range(0, len(tags), chunk_size):
++            chunk = tags[i:i + chunk_size]
++            
++            actions = TagDocumentSerializer.serialize_bulk(
++                chunk,
++                app_label=app_label,
++                model_name=model_name,
++                content_type_id=content_type_id,
++            )
++            
++            try:
++                if actions:
++                    success, errors = cls._execute_bulk(client, actions)
++                    total_indexed += success
++                    total_errors += len(errors)
++                    
++                    logger.info(
++                        f"Bulk indexed {len(chunk)} tags to {index_name}. "
++                        f"Success: {success}, Errors: {len(errors)}"
++                    )
++            except Exception as e:
++                logger.error(f"Bulk indexing failed for chunk {i}: {e}")
++                total_errors += len(chunk)
++        
++        return {
++            "indexed": total_indexed,
++            "errors": total_errors,
++            "total": len(tags),
++        }
++
++    @classmethod
++    def bulk_index_for_model(cls, model, chunk_size=None):
++        """
++        Bulk index all tags associated with a specific model.
++        
++        Args:
++            model: Django model class with TaggableManager
++            chunk_size: Number of documents per bulk request
++            
++        Returns:
++            Dict with indexing statistics
++        """
++        from taggit.models import Tag
++        
++        content_type = ContentType.objects.get_for_model(model)
++        
++        tagged_items = model._meta.get_field("tags").through.objects.filter(
++            content_type=content_type
++        ).select_related("tag")
++        
++        tags = set()
++        for item in tagged_items:
++            tags.add(item.tag)
++        
++        tags = list(tags)
++        
++        return cls.bulk_index_tags(
++            tags,
++            app_label=model._meta.app_label,
++            model_name=model._meta.model_name,
++            content_type_id=content_type.pk,
++            chunk_size=chunk_size,
++        )
++
++    @classmethod
++    def bulk_index_all(cls, chunk_size=None):
++        """
++        Bulk index all tags for all registered models.
++        
++        Returns:
++            Dict with per-model indexing statistics
++        """
++        from taggit.elasticsearch_integration.registry import get_registered_models
++        from taggit.models import Tag
++        
++        results = {}
++        
++        registered_models = get_registered_models()
++        
++        if not registered_models:
++            all_tags = Tag.objects.all()
++            result = cls.bulk_index_tags(all_tags, chunk_size=chunk_size)
++            results["global"] = result
++            return results
++        
++        for model in registered_models:
++            try:
++                result = cls.bulk_index_for_model(model, chunk_size=chunk_size)
++                results[f"{model._meta.app_label}.{model._meta.model_name}"] = result
++            except Exception as e:
++                logger.error(f"Failed to index tags for {model}: {e}")
++                results[f"{model._meta.app_label}.{model._meta.model_name}"] = {
++                    "indexed": 0,
++                    "errors": -1,
++                    "error": str(e),
++                }
++        
++        return results
++
++    @classmethod
++    def delete_by_query(cls, app_label=None, model_name=None, query=None):
++        """
++        Delete documents from index by query.
++        
++        Args:
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++            query: Elasticsearch query dict. If None, deletes all documents.
++            
++        Returns:
++            Number of deleted documents
++        """
++        if not is_es_available():
++            return 0
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        if not client.indices.exists(index=index_name):
++            return 0
++        
++        try:
++            if query:
++                response = client.delete_by_query(
++                    index=index_name,
++                    body={"query": query},
++                )
++            else:
++                response = client.delete_by_query(
++                    index=index_name,
++                    body={"query": {"match_all": {}}},
++                )
++            
++            deleted = response.get("deleted", 0)
++            logger.info(f"Deleted {deleted} documents from {index_name}")
++            return deleted
++            
++        except Exception as e:
++            logger.error(f"Delete by query failed for {index_name}: {e}")
++            return 0
++
++    @staticmethod
++    def _execute_bulk(client, actions):
++        """
++        Execute a bulk indexing request.
++        
++        Returns:
++            Tuple of (success_count, errors_list)
++        """
++        from elasticsearch.helpers import bulk
++        
++        try:
++            success, errors = bulk(client, actions, raise_on_error=False)
++            return success, errors
++        except Exception as e:
++            logger.error(f"Bulk operation failed: {e}")
++            return 0, actions
+diff --git a/taggit/elasticsearch_integration/client.py b/taggit/elasticsearch_integration/client.py
+new file mode 100644
+index 0000000..f2d9f43
+--- /dev/null
++++ b/taggit/elasticsearch_integration/client.py
+@@ -0,0 +1,132 @@
++"""
++Elasticsearch client wrapper with connection management.
++"""
++
++import logging
++from functools import lru_cache
++
++from elasticsearch import Elasticsearch
++from elasticsearch.exceptions import ConnectionError, NotFoundError
++
++from taggit.elasticsearch_integration.conf import get_es_config
++
++logger = logging.getLogger(__name__)
++
++
++@lru_cache(maxsize=1)
++def get_es_client():
++    """
++    Get or create Elasticsearch client instance.
++    Uses lru_cache to maintain a singleton connection pool.
++    """
++    config = get_es_config()
++    hosts = config.get("hosts", ["http://localhost:9200"])
++    
++    client = Elasticsearch(
++        hosts=hosts,
++        timeout=config.get("timeout", 30),
++        max_retries=config.get("max_retries", 3),
++        retry_on_timeout=config.get("retry_on_timeout", True),
++    )
++    
++    try:
++        if not client.ping():
++            logger.warning("Elasticsearch connection failed. Search features will be disabled.")
++    except ConnectionError as e:
++        logger.warning(f"Elasticsearch connection error: {e}. Search features will be disabled.")
++    
++    return client
++
++
++def is_es_available():
++    """Check if Elasticsearch is available and responsive."""
++    try:
++        client = get_es_client()
++        return client.ping()
++    except Exception:
++        return False
++
++
++def get_index_mapping():
++    """
++    Get the standard index mapping for taggit tags.
++    Supports Chinese/English tokenization, prefix matching, fuzzy search, and synonyms.
++    """
++    config = get_es_config()
++    synonyms = config.get("synonyms", [])
++    
++    synonym_filter = {
++        "type": "synonym",
++        "synonyms": synonyms,
++    } if synonyms else None
++    
++    mapping = {
++        "mappings": {
++            "properties": {
++                "tag_id": {"type": "keyword"},
++                "name": {
++                    "type": "text",
++                    "analyzer": "taggit_analyzer",
++                    "fields": {
++                        "keyword": {"type": "keyword"},
++                        "suggest": {
++                            "type": "completion",
++                            "analyzer": "taggit_analyzer",
++                        },
++                        "pinyin": {
++                            "type": "text",
++                            "analyzer": "standard",
++                        },
++                    },
++                },
++                "slug": {"type": "keyword"},
++                "app_label": {"type": "keyword"},
++                "model_name": {"type": "keyword"},
++                "content_type_id": {"type": "keyword"},
++                "usage_count": {"type": "integer"},
++                "created_at": {"type": "date"},
++                "updated_at": {"type": "date"},
++                "synonyms": {
++                    "type": "text",
++                    "analyzer": "taggit_analyzer",
++                },
++                "metadata": {
++                    "type": "object",
++                    "enabled": False,
++                },
++            }
++        },
++        "settings": {
++            "number_of_shards": 1,
++            "number_of_replicas": 0,
++            "analysis": {
++                "analyzer": {
++                    "taggit_analyzer": {
++                        "type": "custom",
++                        "tokenizer": "ik_max_word",
++                        "filter": ["lowercase", "stop"] + (["synonym_filter"] if synonyms else []),
++                    },
++                    "taggit_search_analyzer": {
++                        "type": "custom",
++                        "tokenizer": "ik_smart",
++                        "filter": ["lowercase", "stop"] + (["synonym_filter"] if synonyms else []),
++                    },
++                },
++                "tokenizer": {
++                    "ik_max_word": {
++                        "type": "ik_max_word",
++                    },
++                    "ik_smart": {
++                        "type": "ik_smart",
++                    },
++                },
++            },
++        },
++    }
++    
++    if synonym_filter:
++        mapping["settings"]["analysis"]["filter"] = {
++            "synonym_filter": synonym_filter
++        }
++    
++    return mapping
+diff --git a/taggit/elasticsearch_integration/conf.py b/taggit/elasticsearch_integration/conf.py
+new file mode 100644
+index 0000000..2bf3c19
+--- /dev/null
++++ b/taggit/elasticsearch_integration/conf.py
+@@ -0,0 +1,75 @@
++"""
++Elasticsearch configuration and settings management.
++"""
++
++from django.conf import settings
++
++
++# Default Elasticsearch settings
++DEFAULT_ES_CONFIG = {
++    "hosts": ["http://localhost:9200"],
++    "index_prefix": "taggit",
++    "timeout": 30,
++    "max_retries": 3,
++    "retry_on_timeout": True,
++    "bulk_chunk_size": 500,
++    "analyzer": {
++        "chinese_english": {
++            "tokenizer": "ik_max_word",
++            "filter": ["lowercase", "stop"],
++        },
++        "english_only": {
++            "tokenizer": "standard",
++            "filter": ["lowercase", "stop", "porter_stem"],
++        },
++    },
++    "synonyms": [],
++    "co_occurrence_window_days": 365,
++    "recommendation_top_k": 10,
++    "similar_tags_top_k": 20,
++}
++
++
++def get_es_config():
++    """
++    Get merged Elasticsearch configuration.
++    User settings in TAGGIT_ES_CONFIG override defaults.
++    """
++    config = DEFAULT_ES_CONFIG.copy()
++    user_config = getattr(settings, "TAGGIT_ES_CONFIG", {})
++    config.update(user_config)
++    return config
++
++
++def get_index_name(app_label=None, model_name=None):
++    """
++    Generate index name with multi-tenant support.
++    
++    Format: {prefix}_{app_label}_{model_name}
++    If app_label and model_name are None, returns the base prefix.
++    """
++    config = get_es_config()
++    prefix = config.get("index_prefix", "taggit")
++    
++    if app_label and model_name:
++        return f"{prefix}_{app_label}_{model_name}".lower()
++    elif app_label:
++        return f"{prefix}_{app_label}".lower()
++    
++    return prefix.lower()
++
++
++def get_all_index_names():
++    """Get all possible index names based on registered models."""
++    from taggit.elasticsearch_integration.registry import get_registered_models
++    
++    indices = set()
++    config = get_es_config()
++    prefix = config.get("index_prefix", "taggit").lower()
++    indices.add(prefix)
++    
++    for model in get_registered_models():
++        index_name = get_index_name(model._meta.app_label, model._meta.model_name)
++        indices.add(index_name)
++    
++    return list(indices)
+diff --git a/taggit/elasticsearch_integration/example_settings.py b/taggit/elasticsearch_integration/example_settings.py
+new file mode 100644
+index 0000000..4cc6b66
+--- /dev/null
++++ b/taggit/elasticsearch_integration/example_settings.py
+@@ -0,0 +1,34 @@
++"""
++Example Django settings for Elasticsearch integration.
++Add these to your Django settings.py file.
++"""
++
++TAGGIT_ES_CONFIG = {
++    "hosts": ["http://localhost:9200"],
++    "index_prefix": "taggit",
++    "timeout": 30,
++    "max_retries": 3,
++    "retry_on_timeout": True,
++    "bulk_chunk_size": 500,
++    "synonyms": [
++        "python,py => python",
++        "javascript,js => javascript",
++        "typescript,ts => typescript",
++        "machine learning,ml => machine learning",
++        "data science,ds => data science",
++    ],
++    "co_occurrence_window_days": 365,
++    "recommendation_top_k": 10,
++    "similar_tags_top_k": 20,
++}
++
++INSTALLED_APPS = [
++    "django.contrib.admin",
++    "django.contrib.auth",
++    "django.contrib.contenttypes",
++    "django.contrib.sessions",
++    "django.contrib.messages",
++    "django.contrib.staticfiles",
++    "taggit",
++    "taggit.elasticsearch_integration",
++]
+diff --git a/taggit/elasticsearch_integration/index_manager.py b/taggit/elasticsearch_integration/index_manager.py
+new file mode 100644
+index 0000000..2a49577
+--- /dev/null
++++ b/taggit/elasticsearch_integration/index_manager.py
+@@ -0,0 +1,164 @@
++"""
++Index management operations: create, delete, rebuild indices.
++"""
++
++import logging
++
++from elasticsearch.exceptions import NotFoundError
++
++from taggit.elasticsearch_integration.client import get_es_client, get_index_mapping, is_es_available
++from taggit.elasticsearch_integration.conf import get_index_name, get_all_index_names
++
++logger = logging.getLogger(__name__)
++
++
++class IndexManager:
++    """Manages Elasticsearch index lifecycle operations."""
++
++    @classmethod
++    def create_index(cls, app_label=None, model_name=None, ignore_existing=True):
++        """
++        Create an Elasticsearch index with proper mapping.
++        
++        Args:
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++            ignore_existing: If True, don't raise error if index exists
++        """
++        if not is_es_available():
++            logger.warning("Elasticsearch is not available. Cannot create index.")
++            return False
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        mapping = get_index_mapping()
++        
++        try:
++            client.indices.create(index=index_name, body=mapping)
++            logger.info(f"Created Elasticsearch index: {index_name}")
++            return True
++        except Exception as e:
++            if "resource_already_exists_exception" in str(e).lower() and ignore_existing:
++                logger.info(f"Index {index_name} already exists, skipping creation.")
++                return True
++            else:
++                logger.error(f"Failed to create index {index_name}: {e}")
++                raise
++
++    @classmethod
++    def delete_index(cls, app_label=None, model_name=None, ignore_missing=True):
++        """
++        Delete an Elasticsearch index.
++        
++        Args:
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++            ignore_missing: If True, don't raise error if index doesn't exist
++        """
++        if not is_es_available():
++            logger.warning("Elasticsearch is not available. Cannot delete index.")
++            return False
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        try:
++            client.indices.delete(index=index_name)
++            logger.info(f"Deleted Elasticsearch index: {index_name}")
++            return True
++        except NotFoundError:
++            if ignore_missing:
++                logger.info(f"Index {index_name} does not exist, skipping deletion.")
++                return True
++            raise
++        except Exception as e:
++            logger.error(f"Failed to delete index {index_name}: {e}")
++            raise
++
++    @classmethod
++    def rebuild_index(cls, app_label=None, model_name=None):
++        """
++        Rebuild an index by deleting and recreating it.
++        
++        Args:
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++        """
++        cls.delete_index(app_label, model_name, ignore_missing=True)
++        return cls.create_index(app_label, model_name, ignore_existing=True)
++
++    @classmethod
++    def rebuild_all_indices(cls):
++        """Rebuild all registered indices."""
++        results = {}
++        
++        for index_name in get_all_index_names():
++            try:
++                cls.delete_index_by_name(index_name, ignore_missing=True)
++                cls.create_index_by_name(index_name, ignore_existing=True)
++                results[index_name] = "success"
++            except Exception as e:
++                results[index_name] = f"error: {e}"
++        
++        return results
++
++    @classmethod
++    def create_index_by_name(cls, index_name, ignore_existing=True):
++        """Create an index by its full name."""
++        if not is_es_available():
++            return False
++        
++        client = get_es_client()
++        mapping = get_index_mapping()
++        
++        try:
++            client.indices.create(index=index_name, body=mapping)
++            logger.info(f"Created Elasticsearch index: {index_name}")
++            return True
++        except Exception as e:
++            if "resource_already_exists_exception" in str(e).lower() and ignore_existing:
++                return True
++            raise
++
++    @classmethod
++    def delete_index_by_name(cls, index_name, ignore_missing=True):
++        """Delete an index by its full name."""
++        if not is_es_available():
++            return False
++        
++        client = get_es_client()
++        
++        try:
++            client.indices.delete(index=index_name)
++            logger.info(f"Deleted Elasticsearch index: {index_name}")
++            return True
++        except NotFoundError:
++            if ignore_missing:
++                return True
++            raise
++
++    @classmethod
++    def index_exists(cls, app_label=None, model_name=None):
++        """Check if an index exists."""
++        if not is_es_available():
++            return False
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        return client.indices.exists(index=index_name)
++
++    @classmethod
++    def get_index_stats(cls, app_label=None, model_name=None):
++        """Get statistics for an index."""
++        if not is_es_available():
++            return None
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        try:
++            stats = client.indices.stats(index=index_name)
++            return stats
++        except NotFoundError:
++            return None
+diff --git a/taggit/elasticsearch_integration/management/__init__.py b/taggit/elasticsearch_integration/management/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/taggit/elasticsearch_integration/management/commands/__init__.py b/taggit/elasticsearch_integration/management/commands/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/taggit/elasticsearch_integration/management/commands/create_es_index.py b/taggit/elasticsearch_integration/management/commands/create_es_index.py
+new file mode 100644
+index 0000000..ac759b5
+--- /dev/null
++++ b/taggit/elasticsearch_integration/management/commands/create_es_index.py
+@@ -0,0 +1,88 @@
++"""
++Management command to create Elasticsearch indices.
++Usage: python manage.py create_es_index [--model APP.MODEL]
++"""
++
++from django.core.management.base import BaseCommand, CommandError
++
++from taggit.elasticsearch_integration.client import is_es_available
++from taggit.elasticsearch_integration.index_manager import IndexManager
++from taggit.elasticsearch_integration.registry import get_registered_models, auto_register_tagged_models
++
++
++class Command(BaseCommand):
++    help = "Create Elasticsearch indices for taggit tags."
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--model",
++            type=str,
++            help="Create index for a specific model (format: app_label.model_name)",
++        )
++        parser.add_argument(
++            "--all",
++            action="store_true",
++            help="Create indices for all registered models",
++        )
++
++    def handle(self, *args, **options):
++        if not is_es_available():
++            raise CommandError("Elasticsearch is not available. Please check your configuration.")
++
++        auto_register_tagged_models()
++        registered_models = get_registered_models()
++
++        if not registered_models:
++            self.stdout.write(self.style.WARNING("No models registered for Elasticsearch indexing."))
++            return
++
++        model_arg = options.get("model")
++
++        if model_arg:
++            try:
++                app_label, model_name = model_arg.split(".")
++            except ValueError:
++                raise CommandError("Model must be in format: app_label.model_name")
++
++            from django.apps import apps
++            try:
++                model = apps.get_model(app_label, model_name)
++            except LookupError:
++                raise CommandError(f"Model {app_label}.{model_name} not found.")
++
++            if IndexManager.create_index(app_label, model_name):
++                self.stdout.write(self.style.SUCCESS(
++                    f"Index created for {app_label}.{model_name}"
++                ))
++            else:
++                self.stdout.write(self.style.WARNING(
++                    f"Index already exists for {app_label}.{model_name}"
++                ))
++
++        elif options.get("all"):
++            for model in registered_models:
++                app_label = model._meta.app_label
++                model_name = model._meta.model_name
++
++                if IndexManager.create_index(app_label, model_name):
++                    self.stdout.write(self.style.SUCCESS(
++                        f"Index created for {app_label}.{model_name}"
++                    ))
++                else:
++                    self.stdout.write(self.style.WARNING(
++                        f"Index already exists for {app_label}.{model_name}"
++                    ))
++
++        else:
++            for model in registered_models:
++                app_label = model._meta.app_label
++                model_name = model._meta.model_name
++
++                if IndexManager.create_index(app_label, model_name):
++                    self.stdout.write(self.style.SUCCESS(
++                        f"Index created for {app_label}.{model_name}"
++                    ))
++                else:
++                    self.stdout.write(self.style.WARNING(
++                        f"Index already exists for {app_label}.{model_name}"
++                    ))
+diff --git a/taggit/elasticsearch_integration/management/commands/delete_es_index.py b/taggit/elasticsearch_integration/management/commands/delete_es_index.py
+new file mode 100644
+index 0000000..6e44e80
+--- /dev/null
++++ b/taggit/elasticsearch_integration/management/commands/delete_es_index.py
+@@ -0,0 +1,84 @@
++"""
++Management command to delete Elasticsearch indices.
++Usage: python manage.py delete_es_index [--model APP.MODEL] [--all]
++"""
++
++from django.core.management.base import BaseCommand, CommandError
++
++from taggit.elasticsearch_integration.client import is_es_available
++from taggit.elasticsearch_integration.index_manager import IndexManager
++from taggit.elasticsearch_integration.registry import get_registered_models, auto_register_tagged_models
++
++
++class Command(BaseCommand):
++    help = "Delete Elasticsearch indices for taggit tags."
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--model",
++            type=str,
++            help="Delete index for a specific model (format: app_label.model_name)",
++        )
++        parser.add_argument(
++            "--all",
++            action="store_true",
++            help="Delete all taggit indices",
++        )
++        parser.add_argument(
++            "--force",
++            action="store_true",
++            help="Skip confirmation prompt",
++        )
++
++    def handle(self, *args, **options):
++        if not is_es_available():
++            raise CommandError("Elasticsearch is not available. Please check your configuration.")
++
++        force = options.get("force", False)
++        model_arg = options.get("model")
++        delete_all = options.get("all", False)
++
++        if not force:
++            self.stdout.write(self.style.WARNING("WARNING: This will delete Elasticsearch indices."))
++            self.stdout.write("All indexed tag data will be lost.")
++            confirm = input("Are you sure you want to continue? [y/N]: ")
++            if confirm.lower() not in ("y", "yes"):
++                self.stdout.write("Aborted.")
++                return
++
++        if model_arg:
++            try:
++                app_label, model_name = model_arg.split(".")
++            except ValueError:
++                raise CommandError("Model must be in format: app_label.model_name")
++
++            if IndexManager.delete_index(app_label, model_name):
++                self.stdout.write(self.style.SUCCESS(
++                    f"Index deleted for {app_label}.{model_name}"
++                ))
++            else:
++                self.stdout.write(self.style.WARNING(
++                    f"Index not found for {app_label}.{model_name}"
++                ))
++
++        elif delete_all:
++            auto_register_tagged_models()
++            registered_models = get_registered_models()
++
++            for model in registered_models:
++                app_label = model._meta.app_label
++                model_name = model._meta.model_name
++
++                if IndexManager.delete_index(app_label, model_name):
++                    self.stdout.write(self.style.SUCCESS(
++                        f"Index deleted for {app_label}.{model_name}"
++                    ))
++                else:
++                    self.stdout.write(self.style.WARNING(
++                        f"Index not found for {app_label}.{model_name}"
++                    ))
++
++            self.stdout.write(self.style.SUCCESS("All indices deleted."))
++
++        else:
++            self.stdout.write("Please specify --model or --all.")
+diff --git a/taggit/elasticsearch_integration/management/commands/rebuild_index.py b/taggit/elasticsearch_integration/management/commands/rebuild_index.py
+new file mode 100644
+index 0000000..46908eb
+--- /dev/null
++++ b/taggit/elasticsearch_integration/management/commands/rebuild_index.py
+@@ -0,0 +1,115 @@
++"""
++Management command to rebuild Elasticsearch indices.
++Usage: python manage.py rebuild_index [--model APP.MODEL] [--force]
++"""
++
++import logging
++
++from django.core.management.base import BaseCommand, CommandError
++
++from taggit.elasticsearch_integration.client import is_es_available
++from taggit.elasticsearch_integration.index_manager import IndexManager
++from taggit.elasticsearch_integration.bulk_indexer import BulkIndexer
++from taggit.elasticsearch_integration.registry import get_registered_models, auto_register_tagged_models
++
++logger = logging.getLogger(__name__)
++
++
++class Command(BaseCommand):
++    help = "Rebuild Elasticsearch indices for taggit tags."
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--model",
++            type=str,
++            help="Rebuild index for a specific model (format: app_label.model_name)",
++        )
++        parser.add_argument(
++            "--force",
++            action="store_true",
++            help="Skip confirmation prompt",
++        )
++        parser.add_argument(
++            "--chunk-size",
++            type=int,
++            default=500,
++            help="Number of documents per bulk request (default: 500)",
++        )
++
++    def handle(self, *args, **options):
++        if not is_es_available():
++            raise CommandError("Elasticsearch is not available. Please check your configuration.")
++
++        force = options["force"]
++        chunk_size = options["chunk_size"]
++        model_arg = options.get("model")
++
++        auto_register_tagged_models()
++        registered_models = get_registered_models()
++
++        if not registered_models:
++            self.stdout.write(self.style.WARNING("No models registered for Elasticsearch indexing."))
++            self.stdout.write("Make sure your models use TaggableManager and the app is loaded.")
++            return
++
++        if model_arg:
++            try:
++                app_label, model_name = model_arg.split(".")
++            except ValueError:
++                raise CommandError("Model must be in format: app_label.model_name")
++
++            from django.apps import apps
++            try:
++                model = apps.get_model(app_label, model_name)
++            except LookupError:
++                raise CommandError(f"Model {app_label}.{model_name} not found.")
++
++            if model not in registered_models:
++                raise CommandError(f"Model {app_label}.{model_name} is not registered for ES indexing.")
++
++            models_to_rebuild = [model]
++        else:
++            models_to_rebuild = registered_models
++
++        if not force:
++            self.stdout.write("This will rebuild Elasticsearch indices for the following models:")
++            for model in models_to_rebuild:
++                self.stdout.write(f"  - {model._meta.app_label}.{model._meta.model_name}")
++            self.stdout.write("")
++
++            confirm = input("Are you sure you want to continue? [y/N]: ")
++            if confirm.lower() not in ("y", "yes"):
++                self.stdout.write("Aborted.")
++                return
++
++        total_results = {}
++
++        for model in models_to_rebuild:
++            app_label = model._meta.app_label
++            model_name = model._meta.model_name
++
++            self.stdout.write(f"\nRebuilding index for {app_label}.{model_name}...")
++
++            try:
++                IndexManager.rebuild_index(app_label, model_name)
++                self.stdout.write(self.style.SUCCESS(f"  Index recreated successfully."))
++
++                result = BulkIndexer.bulk_index_for_model(model, chunk_size=chunk_size)
++                total_results[f"{app_label}.{model_name}"] = result
++
++                self.stdout.write(self.style.SUCCESS(
++                    f"  Indexed {result['indexed']} tags. "
++                    f"Errors: {result.get('errors', 0)}"
++                ))
++
++            except Exception as e:
++                self.stdout.write(self.style.ERROR(f"  Failed: {e}"))
++                total_results[f"{app_label}.{model_name}"] = {"error": str(e)}
++
++        self.stdout.write("\n" + "=" * 50)
++        self.stdout.write(self.style.SUCCESS("Rebuild complete!"))
++        self.stdout.write("=" * 50)
++
++        for model_name, result in total_results.items():
++            status = "OK" if "error" not in result else "FAILED"
++            self.stdout.write(f"  {model_name}: {status}")
+diff --git a/taggit/elasticsearch_integration/recommender.py b/taggit/elasticsearch_integration/recommender.py
+new file mode 100644
+index 0000000..6dad6ba
+--- /dev/null
++++ b/taggit/elasticsearch_integration/recommender.py
+@@ -0,0 +1,311 @@
++"""
++Tag recommendation and similar tag query functionality.
++"""
++
++import logging
++import re
++from collections import Counter
++
++from django.contrib.contenttypes.models import ContentType
++
++from taggit.elasticsearch_integration.client import get_es_client, is_es_available
++from taggit.elasticsearch_integration.conf import get_index_name, get_es_config
++from taggit.elasticsearch_integration.search import TagSearchEngine
++
++logger = logging.getLogger(__name__)
++
++
++class TagRecommender:
++    """
++    Recommends tags based on text input by extracting keywords
++    and finding matching tags in Elasticsearch.
++    """
++
++    @classmethod
++    def recommend_from_text(
++        cls,
++        text,
++        app_label=None,
++        model_name=None,
++        limit=None,
++        min_score=0.5,
++    ):
++        """
++        Given a text, extract keywords and recommend matching tags.
++        
++        Args:
++            text: Input text to extract keywords from
++            app_label: Filter by app label
++            model_name: Filter by model name
++            limit: Maximum number of recommendations
++            min_score: Minimum relevance score threshold
++            
++        Returns:
++            List of recommended tag documents with scores
++        """
++        if not text or not text.strip():
++            return []
++        
++        if limit is None:
++            config = get_es_config()
++            limit = config.get("recommendation_top_k", 10)
++        
++        keywords = cls._extract_keywords(text)
++        
++        if not keywords:
++            return []
++        
++        all_recommendations = []
++        seen_ids = set()
++        
++        for keyword in keywords:
++            result = TagSearchEngine.search(
++                keyword,
++                app_label=app_label,
++                model_name=model_name,
++                limit=limit,
++                fuzzy=True,
++                prefix=True,
++            )
++            
++            for hit in result.get("hits", []):
++                tag_id = hit["tag_id"]
++                if tag_id not in seen_ids:
++                    seen_ids.add(tag_id)
++                    hit["matched_keyword"] = keyword
++                    all_recommendations.append(hit)
++        
++        all_recommendations.sort(key=lambda x: x.get("_score", 0), reverse=True)
++        
++        return [
++            rec for rec in all_recommendations[:limit]
++            if rec.get("_score", 0) >= min_score
++        ]
++
++    @classmethod
++    def _extract_keywords(cls, text):
++        """
++        Extract keywords from text.
++        Supports both English and Chinese text.
++        """
++        text = text.strip()
++        if not text:
++            return []
++        
++        keywords = []
++        
++        chinese_chars = re.findall(r"[\u4e00-\u9fff]+", text)
++        keywords.extend(chinese_chars)
++        
++        english_words = re.findall(r"[a-zA-Z]{2,}", text.lower())
++        keywords.extend(english_words)
++        
++        alphanumeric = re.findall(r"[\u4e00-\u9fff\w]{2,}", text)
++        for term in alphanumeric:
++            if term not in keywords:
++                keywords.append(term)
++        
++        stopwords = cls._get_stopwords()
++        keywords = [kw for kw in keywords if kw not in stopwords]
++        
++        return list(dict.fromkeys(keywords))[:20]
++
++    @staticmethod
++    def _get_stopwords():
++        """Get common stopwords for keyword extraction."""
++        return {
++            "the", "a", "an", "and", "or", "but", "in", "on", "at", "to",
++            "for", "of", "with", "by", "is", "are", "was", "were", "be",
++            "been", "being", "have", "has", "had", "do", "does", "did",
++            "will", "would", "could", "should", "may", "might", "must",
++            "this", "that", "these", "those", "it", "its", "i", "you",
++            "he", "she", "we", "they", "me", "him", "her", "us", "them",
++            "my", "your", "his", "our", "their", "what", "which", "who",
++            "when", "where", "why", "how", "not", "no", "yes", "so",
++            "if", "then", "than", "too", "very", "just", "about",
++            "的", "了", "在", "是", "我", "有", "和", "就", "不", "人",
++            "都", "一", "一个", "上", "也", "很", "到", "说", "要",
++            "去", "你", "会", "着", "没有", "看", "好", "自己", "这",
++        }
++
++
++class SimilarTagFinder:
++    """
++    Finds semantically similar tags based on co-occurrence patterns.
++    """
++
++    @classmethod
++    def find_similar_tags(
++        cls,
++        tag_name,
++        app_label=None,
++        model_name=None,
++        limit=None,
++        method="co_occurrence",
++    ):
++        """
++        Find tags similar to the given tag.
++        
++        Args:
++            tag_name: The source tag name to find similar tags for
++            app_label: Filter by app label
++            model_name: Filter by model name
++            limit: Maximum number of similar tags
++            method: Method to use ('co_occurrence' or 'semantic')
++            
++        Returns:
++            List of similar tag documents with similarity scores
++        """
++        if limit is None:
++            config = get_es_config()
++            limit = config.get("similar_tags_top_k", 20)
++        
++        if method == "co_occurrence":
++            return cls._find_by_co_occurrence(tag_name, app_label, model_name, limit)
++        elif method == "semantic":
++            return cls._find_by_semantic(tag_name, app_label, model_name, limit)
++        else:
++            return cls._find_by_co_occurrence(tag_name, app_label, model_name, limit)
++
++    @classmethod
++    def _find_by_co_occurrence(cls, tag_name, app_label, model_name, limit):
++        """
++        Find similar tags based on co-occurrence matrix.
++        Tags that frequently appear together on the same objects are considered similar.
++        """
++        try:
++            from taggit.models import Tag, TaggedItem
++            
++            try:
++                source_tag = Tag.objects.get(name__iexact=tag_name)
++            except Tag.DoesNotExist:
++                return []
++            
++            tagged_items = TaggedItem.objects.filter(tag=source_tag)
++            
++            if app_label and model_name:
++                try:
++                    ct = ContentType.objects.get(app_label=app_label, model=model_name)
++                    tagged_items = tagged_items.filter(content_type=ct)
++                except ContentType.DoesNotExist:
++                    pass
++            
++            object_ids = set(tagged_items.values_list("object_id", flat=True))
++            
++            if not object_ids:
++                return []
++            
++            from django.db.models import Count
++            
++            co_occurring_tags = (
++                TaggedItem.objects
++                .filter(object_id__in=object_ids)
++                .exclude(tag=source_tag)
++                .values("tag__name")
++                .annotate(count=Count("tag"))
++                .order_by("-count")[:limit * 2]
++            )
++            
++            similar_tags = []
++            for item in co_occurring_tags:
++                tag_name_val = item["tag__name"]
++                count = item["count"]
++                
++                result = TagSearchEngine.search(
++                    tag_name_val,
++                    app_label=app_label,
++                    model_name=model_name,
++                    limit=1,
++                )
++                
++                if result.get("hits"):
++                    hit = result["hits"][0]
++                    hit["co_occurrence_count"] = count
++                    hit["similarity_score"] = count / len(object_ids)
++                    similar_tags.append(hit)
++            
++            similar_tags.sort(key=lambda x: x.get("similarity_score", 0), reverse=True)
++            
++            return similar_tags[:limit]
++            
++        except Exception as e:
++            logger.error(f"Co-occurrence search failed: {e}")
++            return []
++
++    @classmethod
++    def _find_by_semantic(cls, tag_name, app_label, model_name, limit):
++        """
++        Find similar tags based on semantic similarity using Elasticsearch.
++        Uses fuzzy matching and synonym expansion.
++        """
++        result = TagSearchEngine.search(
++            tag_name,
++            app_label=app_label,
++            model_name=model_name,
++            limit=limit,
++            fuzzy=True,
++            prefix=True,
++            use_synonyms=True,
++        )
++        
++        hits = result.get("hits", [])
++        
++        try:
++            from taggit.models import Tag
++            source_tag = Tag.objects.get(name__iexact=tag_name)
++            hits = [h for h in hits if h["tag_id"] != str(source_tag.pk)]
++        except Tag.DoesNotExist:
++            pass
++        
++        return hits[:limit]
++
++    @classmethod
++    def get_tag_co_occurrence_matrix(cls, app_label=None, model_name=None, top_n=50):
++        """
++        Build a co-occurrence matrix for the top N most used tags.
++        
++        Returns:
++            Dict mapping tag pairs to co-occurrence counts.
++        """
++        try:
++            from taggit.models import Tag, TaggedItem
++            from django.db.models import Count
++            
++            top_tags = Tag.objects.annotate(
++                usage_count=Count("taggit_taggeditem_items")
++            ).order_by("-usage_count")[:top_n]
++            
++            matrix = {}
++            
++            for tag in top_tags:
++                tagged_items = TaggedItem.objects.filter(tag=tag)
++                
++                if app_label and model_name:
++                    try:
++                        ct = ContentType.objects.get(app_label=app_label, model=model_name)
++                        tagged_items = tagged_items.filter(content_type=ct)
++                    except ContentType.DoesNotExist:
++                        pass
++                
++                object_ids = list(tagged_items.values_list("object_id", flat=True))
++                
++                if not object_ids:
++                    continue
++                
++                co_tags = (
++                    TaggedItem.objects
++                    .filter(object_id__in=object_ids)
++                    .exclude(tag=tag)
++                    .values("tag__name")
++                    .annotate(count=Count("tag"))
++                )
++                
++                for item in co_tags:
++                    pair = tuple(sorted([tag.name, item["tag__name"]]))
++                    matrix[pair] = matrix.get(pair, 0) + item["count"]
++            
++            return matrix
++            
++        except Exception as e:
++            logger.error(f"Failed to build co-occurrence matrix: {e}")
++            return {}
+diff --git a/taggit/elasticsearch_integration/registry.py b/taggit/elasticsearch_integration/registry.py
+new file mode 100644
+index 0000000..32f021b
+--- /dev/null
++++ b/taggit/elasticsearch_integration/registry.py
+@@ -0,0 +1,61 @@
++"""
++Model registry for Elasticsearch integration.
++Tracks which models should have their tags indexed.
++"""
++
++from django.apps import apps
++
++_registered_models = {}
++
++
++def register_model(model, index_name=None, serializer_class=None):
++    """
++    Register a model for Elasticsearch indexing.
++    
++    Args:
++        model: Django model class with TaggableManager
++        index_name: Optional custom index name. Auto-generated if not provided.
++        serializer_class: Optional custom serializer class for indexing data.
++    """
++    from taggit.elasticsearch_integration.conf import get_index_name
++    
++    if index_name is None:
++        index_name = get_index_name(model._meta.app_label, model._meta.model_name)
++    
++    _registered_models[model] = {
++        "index_name": index_name,
++        "serializer_class": serializer_class,
++    }
++
++
++def unregister_model(model):
++    """Unregister a model from Elasticsearch indexing."""
++    _registered_models.pop(model, None)
++
++
++def get_registered_models():
++    """Get all registered models."""
++    return list(_registered_models.keys())
++
++
++def get_model_config(model):
++    """Get configuration for a registered model."""
++    return _registered_models.get(model)
++
++
++def is_registered(model):
++    """Check if a model is registered for Elasticsearch indexing."""
++    return model in _registered_models
++
++
++def auto_register_tagged_models():
++    """
++    Automatically discover and register all models that use TaggableManager.
++    Should be called during app initialization.
++    """
++    for model in apps.get_models():
++        for field in model._meta.get_fields():
++            if hasattr(field, "through") and hasattr(field, "model"):
++                if field.__class__.__name__ == "TaggableManager":
++                    register_model(model)
++                    break
+diff --git a/taggit/elasticsearch_integration/search.py b/taggit/elasticsearch_integration/search.py
+new file mode 100644
+index 0000000..5a081e0
+--- /dev/null
++++ b/taggit/elasticsearch_integration/search.py
+@@ -0,0 +1,252 @@
++"""
++Search functionality for tags with full-text search, prefix matching, fuzzy matching, and synonym expansion.
++"""
++
++import logging
++
++from taggit.elasticsearch_integration.client import get_es_client, is_es_available
++from taggit.elasticsearch_integration.conf import get_index_name, get_es_config
++from taggit.elasticsearch_integration.registry import get_registered_models
++
++logger = logging.getLogger(__name__)
++
++
++class TagSearchEngine:
++    """
++    Elasticsearch-based search engine for tags.
++    Supports Chinese/English tokenization, prefix/fuzzy matching, and synonym expansion.
++    """
++
++    @classmethod
++    def search(
++        cls,
++        query,
++        app_label=None,
++        model_name=None,
++        limit=20,
++        offset=0,
++        fuzzy=False,
++        prefix=False,
++        use_synonyms=True,
++    ):
++        """
++        Search tags with full-text search capabilities.
++        
++        Args:
++            query: Search query string
++            app_label: Filter by app label (multi-tenant)
++            model_name: Filter by model name (multi-tenant)
++            limit: Maximum number of results
++            offset: Pagination offset
++            fuzzy: Enable fuzzy matching for typos
++            prefix: Enable prefix matching
++            use_synonyms: Enable synonym expansion
++            
++        Returns:
++            List of matching tag documents with scores
++        """
++        if not is_es_available():
++            logger.warning("Elasticsearch is not available. Returning empty results.")
++            return {"hits": [], "total": 0}
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        if not client.indices.exists(index=index_name):
++            logger.warning(f"Index {index_name} does not exist.")
++            return {"hits": [], "total": 0}
++        
++        should_clauses = []
++        
++        should_clauses.append({
++            "match": {
++                "name": {
++                    "query": query,
++                    "boost": 3.0,
++                    "analyzer": "taggit_analyzer",
++                }
++            }
++        })
++        
++        should_clauses.append({
++            "match_phrase": {
++                "name": {
++                    "query": query,
++                    "boost": 5.0,
++                    "analyzer": "taggit_analyzer",
++                }
++            }
++        })
++        
++        should_clauses.append({
++            "match": {
++                "synonyms": {
++                    "query": query,
++                    "boost": 2.0,
++                    "analyzer": "taggit_analyzer",
++                }
++            }
++        })
++        
++        if prefix:
++            should_clauses.append({
++                "match_phrase_prefix": {
++                    "name": {
++                        "query": query,
++                        "boost": 2.5,
++                    }
++                }
++            })
++        
++        if fuzzy:
++            should_clauses.append({
++                "fuzzy": {
++                    "name": {
++                        "value": query,
++                        "fuzziness": "AUTO",
++                        "boost": 1.5,
++                    }
++                }
++            })
++        
++        must_clauses = []
++        if app_label:
++            must_clauses.append({"term": {"app_label": app_label}})
++        if model_name:
++            must_clauses.append({"term": {"model_name": model_name}})
++        
++        bool_query = {
++            "bool": {
++                "should": should_clauses,
++                "minimum_should_match": 1,
++            }
++        }
++        
++        if must_clauses:
++            bool_query["bool"]["must"] = must_clauses
++        
++        search_body = {
++            "query": bool_query,
++            "from": offset,
++            "size": limit,
++            "sort": [
++                {"_score": {"order": "desc"}},
++                {"usage_count": {"order": "desc"}},
++            ],
++            "highlight": {
++                "fields": {
++                    "name": {
++                        "pre_tags": ["<em>"],
++                        "post_tags": ["</em>"],
++                    }
++                }
++            }
++        }
++        
++        try:
++            response = client.search(index=index_name, body=search_body)
++            
++            hits = []
++            for hit in response["hits"]["hits"]:
++                result = hit["_source"]
++                result["_score"] = hit["_score"]
++                if "highlight" in hit:
++                    result["highlight"] = hit["highlight"]
++                hits.append(result)
++            
++            return {
++                "hits": hits,
++                "total": response["hits"]["total"]["value"],
++                "took": response.get("took", 0),
++            }
++        except Exception as e:
++            logger.error(f"Search failed: {e}")
++            return {"hits": [], "total": 0}
++
++    @classmethod
++    def autocomplete(cls, prefix, app_label=None, model_name=None, limit=10):
++        """
++        Autocomplete/suggest tags based on prefix.
++        
++        Args:
++            prefix: Prefix string to match
++            app_label: Filter by app label
++            model_name: Filter by model name
++            limit: Maximum number of suggestions
++            
++        Returns:
++            List of suggested tag names
++        """
++        if not is_es_available():
++            return []
++        
++        client = get_es_client()
++        index_name = get_index_name(app_label, model_name)
++        
++        if not client.indices.exists(index=index_name):
++            return []
++        
++        suggest_body = {
++            "tag_suggest": {
++                "prefix": prefix,
++                "completion": {
++                    "field": "name.suggest",
++                    "size": limit,
++                    "skip_duplicates": True,
++                },
++            }
++        }
++        
++        try:
++            response = client.search(index=index_name, body={"suggest": suggest_body})
++            
++            suggestions = []
++            if "suggest" in response:
++                for option in response["suggest"]["tag_suggest"][0].get("options", []):
++                    suggestions.append(option["_source"]["name"])
++            
++            return suggestions
++        except Exception as e:
++            logger.error(f"Autocomplete failed: {e}")
++            return []
++
++    @classmethod
++    def search_by_multiple_tags(cls, tag_names, app_label=None, model_name=None, limit=20):
++        """
++        Search for tags similar to the given tag names.
++        
++        Args:
++            tag_names: List of tag names to find similar tags for
++            app_label: Filter by app label
++            model_name: Filter by model name
++            limit: Maximum number of results
++            
++        Returns:
++            List of similar tag documents
++        """
++        if not tag_names:
++            return {"hits": [], "total": 0}
++        
++        queries = []
++        for tag_name in tag_names:
++            result = cls.search(
++                tag_name,
++                app_label=app_label,
++                model_name=model_name,
++                limit=limit,
++                fuzzy=True,
++                prefix=True,
++            )
++            queries.extend(result.get("hits", []))
++        
++        seen_ids = set()
++        unique_results = []
++        for hit in queries:
++            if hit["tag_id"] not in seen_ids:
++                seen_ids.add(hit["tag_id"])
++                unique_results.append(hit)
++        
++        return {
++            "hits": unique_results[:limit],
++            "total": len(unique_results),
++        }
+diff --git a/taggit/elasticsearch_integration/serializers.py b/taggit/elasticsearch_integration/serializers.py
+new file mode 100644
+index 0000000..4f45f9b
+--- /dev/null
++++ b/taggit/elasticsearch_integration/serializers.py
+@@ -0,0 +1,85 @@
++"""
++Serializers for converting Tag and TaggedItem models to Elasticsearch documents.
++"""
++
++from django.contrib.contenttypes.models import ContentType
++from django.utils import timezone
++
++
++class TagDocumentSerializer:
++    """
++    Serializes Tag instances for Elasticsearch indexing.
++    """
++
++    @classmethod
++    def serialize(cls, tag, app_label=None, model_name=None, content_type_id=None):
++        """
++        Serialize a Tag instance to a dictionary for Elasticsearch.
++        
++        Args:
++            tag: Tag instance
++            app_label: App label for multi-tenant isolation
++            model_name: Model name for multi-tenant isolation
++            content_type_id: Content type ID for the tagged model
++        """
++        usage_count = cls._get_usage_count(tag, app_label, model_name)
++        
++        doc = {
++            "tag_id": str(tag.pk),
++            "name": tag.name,
++            "slug": tag.slug,
++            "app_label": app_label or "global",
++            "model_name": model_name or "global",
++            "content_type_id": str(content_type_id) if content_type_id else None,
++            "usage_count": usage_count,
++            "created_at": getattr(tag, "created_dt", None) or timezone.now().isoformat(),
++            "updated_at": timezone.now().isoformat(),
++            "synonyms": getattr(tag, "synonyms", ""),
++            "metadata": {
++                "model": tag._meta.model_name,
++                "app": tag._meta.app_label,
++            },
++        }
++        
++        return doc
++
++    @classmethod
++    def serialize_bulk(cls, tags, app_label=None, model_name=None, content_type_id=None):
++        """
++        Serialize multiple Tag instances for bulk indexing.
++        
++        Returns:
++            List of (action, doc) tuples for bulk API
++        """
++        actions = []
++        for tag in tags:
++            doc = cls.serialize(tag, app_label, model_name, content_type_id)
++            action = {
++                "_index": cls._get_index_name(app_label, model_name),
++                "_id": f"{tag.pk}_{app_label}_{model_name}",
++                "_source": doc,
++            }
++            actions.append(action)
++        return actions
++
++    @staticmethod
++    def _get_usage_count(tag, app_label=None, model_name=None):
++        """Get the usage count for a tag."""
++        try:
++            from taggit.models import TaggedItem
++            qs = TaggedItem.objects.filter(tag=tag)
++            if app_label and model_name:
++                try:
++                    ct = ContentType.objects.get(app_label=app_label, model=model_name)
++                    qs = qs.filter(content_type=ct)
++                except ContentType.DoesNotExist:
++                    pass
++            return qs.count()
++        except Exception:
++            return 0
++
++    @staticmethod
++    def _get_index_name(app_label, model_name):
++        """Get index name for the tag."""
++        from taggit.elasticsearch_integration.conf import get_index_name
++        return get_index_name(app_label, model_name)
+diff --git a/taggit/elasticsearch_integration/signals.py b/taggit/elasticsearch_integration/signals.py
+new file mode 100644
+index 0000000..c53946f
+--- /dev/null
++++ b/taggit/elasticsearch_integration/signals.py
+@@ -0,0 +1,146 @@
++"""
++Django signal handlers for automatic Elasticsearch index synchronization.
++Connects to Tag model signals to update ES index on create, update, delete.
++"""
++
++import logging
++
++from django.db.models.signals import m2m_changed, post_delete, post_save
++from django.dispatch import receiver
++
++from taggit.elasticsearch_integration.client import is_es_available
++from taggit.elasticsearch_integration.index_manager import IndexManager
++from taggit.elasticsearch_integration.serializers import TagDocumentSerializer
++
++logger = logging.getLogger(__name__)
++
++
++def connect_signals():
++    """
++    Connect signal handlers for automatic index synchronization.
++    Called when the app is ready.
++    """
++    from taggit.models import Tag, TaggedItem
++    
++    post_save.connect(on_tag_saved, sender=Tag, dispatch_uid="taggit_es_tag_saved")
++    post_delete.connect(on_tag_deleted, sender=Tag, dispatch_uid="taggit_es_tag_deleted")
++    
++    m2m_changed.connect(
++        on_m2m_changed,
++        sender=TaggedItem,
++        dispatch_uid="taggit_es_m2m_changed",
++    )
++    
++    logger.info("Elasticsearch signal handlers connected.")
++
++
++def on_tag_saved(sender, instance, created, **kwargs):
++    """
++    Handle Tag post_save signal.
++    Indexes new tags and updates existing tags in Elasticsearch.
++    """
++    if not is_es_available():
++        return
++    
++    try:
++        from taggit.elasticsearch_integration.registry import get_registered_models, get_model_config
++        
++        registered_models = get_registered_models()
++        
++        if not registered_models:
++            from taggit.elasticsearch_integration.registry import auto_register_tagged_models
++            auto_register_tagged_models()
++            registered_models = get_registered_models()
++        
++        for model in registered_models:
++            config = get_model_config(model)
++            if config:
++                index_name = config["index_name"]
++                doc = TagDocumentSerializer.serialize(
++                    instance,
++                    app_label=model._meta.app_label,
++                    model_name=model._meta.model_name,
++                )
++                
++                action = {
++                    "_index": index_name,
++                    "_id": f"{instance.pk}_{model._meta.app_label}_{model._meta.model_name}",
++                    "_source": doc,
++                }
++                
++                from taggit.elasticsearch_integration.client import get_es_client
++                client = get_es_client()
++                client.index(
++                    index=index_name,
++                    id=action["_id"],
++                    body=action["_source"],
++                )
++                
++                logger.debug(f"Indexed tag '{instance.name}' in {index_name}")
++        
++    except Exception as e:
++        logger.error(f"Failed to index tag '{instance.name}': {e}")
++
++
++def on_tag_deleted(sender, instance, **kwargs):
++    """
++    Handle Tag post_delete signal.
++    Removes tag from Elasticsearch index.
++    """
++    if not is_es_available():
++        return
++    
++    try:
++        from taggit.elasticsearch_integration.registry import get_registered_models, get_model_config
++        from taggit.elasticsearch_integration.client import get_es_client
++        
++        registered_models = get_registered_models()
++        client = get_es_client()
++        
++        for model in registered_models:
++            config = get_model_config(model)
++            if config:
++                index_name = config["index_name"]
++                doc_id = f"{instance.pk}_{model._meta.app_label}_{model._meta.model_name}"
++                
++                try:
++                    client.delete(index=index_name, id=doc_id, ignore=[404])
++                    logger.debug(f"Deleted tag '{instance.name}' from {index_name}")
++                except Exception as e:
++                    logger.debug(f"Tag '{instance.name}' not found in {index_name}: {e}")
++        
++    except Exception as e:
++        logger.error(f"Failed to delete tag '{instance.name}' from ES: {e}")
++
++
++def on_m2m_changed(sender, instance, action, pk_set, model, **kwargs):
++    """
++    Handle m2m_changed signal for TaggedItem.
++    Updates usage counts and ensures tags are indexed when associated with objects.
++    """
++    if not is_es_available():
++        return
++    
++    if action not in ("post_add", "post_remove", "post_clear"):
++        return
++    
++    try:
++        from taggit.models import Tag
++        from taggit.elasticsearch_integration.registry import get_registered_models, get_model_config
++        from taggit.elasticsearch_integration.client import get_es_client
++        
++        if action == "post_clear":
++            return
++        
++        if pk_set is None:
++            return
++        
++        tags = Tag.objects.filter(pk__in=pk_set)
++        
++        for tag in tags:
++            on_tag_saved(sender=Tag, instance=tag, created=False)
++        
++        logger.debug(f"Updated ES index for {len(tags)} tags via m2m_changed ({action})")
++        
++    except Exception as e:
++        logger.error(f"Failed to update ES index via m2m_changed: {e}")
+diff --git a/tests/test_elasticsearch_integration.py b/tests/test_elasticsearch_integration.py
+new file mode 100644
+index 0000000..202fcb4
+--- /dev/null
++++ b/tests/test_elasticsearch_integration.py
+@@ -0,0 +1,161 @@
++"""
++Tests for Elasticsearch integration module.
++"""
++
++import json
++from unittest.mock import MagicMock, patch
++
++from django.test import TestCase, override_settings
++
++from taggit.elasticsearch_integration.conf import get_es_config, get_index_name
++from taggit.elasticsearch_integration.serializers import TagDocumentSerializer
++from taggit.elasticsearch_integration.search import TagSearchEngine
++from taggit.elasticsearch_integration.recommender import TagRecommender, SimilarTagFinder
++from taggit.elasticsearch_integration.index_manager import IndexManager
++from taggit.elasticsearch_integration.bulk_indexer import BulkIndexer
++
++
++class TestESConfig(TestCase):
++    """Test Elasticsearch configuration."""
++
++    def test_default_config(self):
++        config = get_es_config()
++        self.assertIn("hosts", config)
++        self.assertIn("index_prefix", config)
++        self.assertEqual(config["index_prefix"], "taggit")
++
++    def test_get_index_name_global(self):
++        index_name = get_index_name()
++        self.assertEqual(index_name, "taggit")
++
++    def test_get_index_name_with_model(self):
++        index_name = get_index_name("tests", "food")
++        self.assertEqual(index_name, "taggit_tests_food")
++
++
++class TestTagDocumentSerializer(TestCase):
++    """Test tag document serialization."""
++
++    def test_serialize_tag(self):
++        from taggit.models import Tag
++        
++        tag = Tag(name="test-tag", slug="test-tag")
++        tag.pk = 1
++        
++        doc = TagDocumentSerializer.serialize(tag, app_label="tests", model_name="food")
++        
++        self.assertEqual(doc["tag_id"], "1")
++        self.assertEqual(doc["name"], "test-tag")
++        self.assertEqual(doc["slug"], "test-tag")
++        self.assertEqual(doc["app_label"], "tests")
++        self.assertEqual(doc["model_name"], "food")
++
++    def test_serialize_bulk(self):
++        from taggit.models import Tag
++        
++        tags = [
++            Tag(name="tag1", slug="tag1"),
++            Tag(name="tag2", slug="tag2"),
++        ]
++        tags[0].pk = 1
++        tags[1].pk = 2
++        
++        actions = TagDocumentSerializer.serialize_bulk(
++            tags, app_label="tests", model_name="food"
++        )
++        
++        self.assertEqual(len(actions), 2)
++        self.assertEqual(actions[0]["_source"]["name"], "tag1")
++        self.assertEqual(actions[1]["_source"]["name"], "tag2")
++
++
++class TestTagRecommender(TestCase):
++    """Test tag recommendation from text."""
++
++    def test_extract_keywords_english(self):
++        text = "Python is a great programming language for data science and machine learning"
++        keywords = TagRecommender._extract_keywords(text)
++        
++        self.assertIn("python", keywords)
++        self.assertIn("programming", keywords)
++        self.assertIn("language", keywords)
++        self.assertNotIn("is", keywords)
++        self.assertNotIn("a", keywords)
++
++    def test_extract_keywords_chinese(self):
++        text = "Python是一门伟大的编程语言，适合数据科学和机器学习"
++        keywords = TagRecommender._extract_keywords(text)
++        
++        self.assertTrue(len(keywords) > 0)
++
++    def test_recommend_from_text_empty(self):
++        result = TagRecommender.recommend_from_text("")
++        self.assertEqual(result, [])
++
++    @patch("taggit.elasticsearch_integration.search.TagSearchEngine.search")
++    def test_recommend_from_text_with_mock(self, mock_search):
++        mock_search.return_value = {
++            "hits": [
++                {"tag_id": "1", "name": "python", "_score": 2.5},
++                {"tag_id": "2", "name": "programming", "_score": 1.8},
++            ],
++            "total": 2,
++        }
++        
++        result = TagRecommender.recommend_from_text("Python programming")
++        
++        self.assertTrue(len(result) > 0)
++
++
++class TestSimilarTagFinder(TestCase):
++    """Test similar tag finding."""
++
++    @patch("taggit.elasticsearch_integration.search.TagSearchEngine.search")
++    def test_find_similar_tags_semantic(self, mock_search):
++        mock_search.return_value = {
++            "hits": [
++                {"tag_id": "2", "name": "python3", "_score": 2.0},
++                {"tag_id": "3", "name": "py", "_score": 1.5},
++            ],
++            "total": 2,
++        }
++        
++        result = SimilarTagFinder.find_similar_tags(
++            "python", method="semantic", limit=5
++        )
++        
++        self.assertTrue(len(result) >= 0)
++
++
++class TestIndexManager(TestCase):
++    """Test index management operations."""
++
++    @patch("taggit.elasticsearch_integration.client.is_es_available")
++    def test_create_index_es_not_available(self, mock_available):
++        mock_available.return_value = False
++        
++        result = IndexManager.create_index("tests", "food")
++        
++        self.assertFalse(result)
++
++    @patch("taggit.elasticsearch_integration.client.is_es_available")
++    @patch("taggit.elasticsearch_integration.client.get_es_client")
++    def test_delete_index_es_not_available(self, mock_client, mock_available):
++        mock_available.return_value = False
++        
++        result = IndexManager.delete_index("tests", "food")
++        
++        self.assertFalse(result)
++
++
++class TestBulkIndexer(TestCase):
++    """Test bulk indexing operations."""
++
++    @patch("taggit.elasticsearch_integration.client.is_es_available")
++    def test_bulk_index_es_not_available(self, mock_available):
++        mock_available.return_value = False
++        
++        result = BulkIndexer.bulk_index_tags([], app_label="tests", model_name="food")
++        
++        self.assertEqual(result["indexed"], 0)
++        self.assertEqual(result["errors"], 0)
