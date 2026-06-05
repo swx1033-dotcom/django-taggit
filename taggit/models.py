@@ -244,3 +244,65 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
                 name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
             )
         ]
+
+
+class TagHistory(models.Model):
+    OPERATION_ADDED = "added"
+    OPERATION_REMOVED = "removed"
+    OPERATION_CLEARED = "cleared"
+    OPERATION_SET = "set"
+    OPERATION_UNDO = "undo"
+
+    OPERATION_CHOICES = [
+        (OPERATION_ADDED, _("Added")),
+        (OPERATION_REMOVED, _("Removed")),
+        (OPERATION_CLEARED, _("Cleared")),
+        (OPERATION_SET, _("Set")),
+        (OPERATION_UNDO, _("Undo")),
+    ]
+
+    content_type = models.ForeignKey(
+        ContentType,
+        on_delete=models.CASCADE,
+        verbose_name=_("content type"),
+        related_name="taggit_tag_history",
+    )
+    object_id = models.CharField(max_length=255, verbose_name=_("object ID"), db_index=True)
+    content_object = GenericForeignKey("content_type", "object_id")
+    tag_relname = models.CharField(
+        max_length=255,
+        verbose_name=_("tag relation name"),
+        help_text=_("The related_name of the tag through model"),
+    )
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+    operation_type = models.CharField(
+        max_length=20, choices=OPERATION_CHOICES, verbose_name=_("operation type")
+    )
+    tags = models.JSONField(default=list, verbose_name=_("tags"))
+    previous_tags = models.JSONField(
+        default=list,
+        verbose_name=_("previous tags"),
+        help_text=_("Tags before the operation (for undo support)"),
+    )
+    operator = models.CharField(
+        max_length=255, blank=True, default="", verbose_name=_("operator")
+    )
+
+    class Meta:
+        app_label = "taggit"
+        verbose_name = _("tag history")
+        verbose_name_plural = _("tag histories")
+        ordering = ["-timestamp"]
+        indexes = [
+            models.Index(
+                fields=["content_type", "object_id", "tag_relname", "-timestamp"],
+                name="taggit_taghistory_lookup_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return gettext("Tag history for %(object)s: %(operation)s %(tags)s") % {
+            "object": self.content_object,
+            "operation": self.operation_type,
+            "tags": self.tags,
+        }
