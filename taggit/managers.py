@@ -1,4 +1,5 @@
 import uuid
+from contextlib import contextmanager
 from operator import attrgetter
 
 from django.conf import settings
@@ -19,12 +20,31 @@ from django.utils.text import capfirst
 from django.utils.translation import gettext_lazy as _
 
 from taggit.forms import TagField
+from taggit.handlers import record_tag_history
 from taggit.models import (
     CommonGenericTaggedItemBase,
     GenericUUIDTaggedItemBase,
+    TagHistory,
     TaggedItem,
 )
+from taggit.signals import tags_changed
 from taggit.utils import require_instance_manager
+
+
+# Context manager to prevent undo operations from being recorded multiple times
+_undo_in_progress = False
+
+
+@contextmanager
+def undo_operation():
+    """Context manager to mark an operation as an undo."""
+    global _undo_in_progress
+    old_value = _undo_in_progress
+    _undo_in_progress = True
+    try:
+        yield
+    finally:
+        _undo_in_progress = old_value
 
 
 class ExtraJoinRestriction:
@@ -164,12 +184,15 @@ class _TaggableManager(models.Manager):
             prefetch_cache.pop(self.prefetch_cache_name, None)
 
     @require_instance_manager
-    def add(self, *tags, through_defaults=None, tag_kwargs=None, **kwargs):
+    def add(self, *tags, through_defaults=None, tag_kwargs=None, user=None, **kwargs):
         self._remove_prefetched_objects()
         if tag_kwargs is None:
             tag_kwargs = {}
         db = router.db_for_write(self.through, instance=self.instance)
 
+        # Get current tags before change
+        previous_tags = list(self.names())
+        
         tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
         new_ids = {t.pk for t in tag_objs}
 
@@ -182,6 +205,9 @@ class _TaggableManager(models.Manager):
         )
 
         new_ids = new_ids - set(vals)
+        
+        # Get tags actually being added
+        tags_being_added = [t.name for t in tag_objs if t.pk in new_ids]
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -207,6 +233,21 @@ class _TaggableManager(models.Manager):
             pk_set=new_ids,
             using=db,
         )
+        
+        # Get tags after change
+        next_tags = list(self.names())
+        
+        # Send signal to record history
+        if tags_being_added:
+            tags_changed.send(
+                sender=self.__class__,
+                instance=self.instance,
+                action="added",
+                tags=tags_being_added,
+                previous_tags=previous_tags,
+                next_tags=next_tags,
+                user=user,
+            )
 
     def _to_tag_model_instances(self, tags, tag_kwargs):
         """
@@ -341,12 +382,15 @@ class _TaggableManager(models.Manager):
             self.add(*new_objs, through_defaults=through_defaults, **kwargs)
 
     @require_instance_manager
-    def remove(self, *tags):
+    def remove(self, *tags, user=None):
         if not tags:
             return
 
         self._remove_prefetched_objects()
         db = router.db_for_write(self.through, instance=self.instance)
+        
+        # Get current tags before change
+        previous_tags = list(self.names())
 
         qs = (
             self.through._default_manager.using(db)
@@ -355,6 +399,11 @@ class _TaggableManager(models.Manager):
         )
 
         old_ids = set(qs.values_list("tag_id", flat=True))
+        
+        # Get tags actually being removed
+        tags_being_removed = list(
+            qs.values_list("tag__name", flat=True)
+        )
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -375,11 +424,36 @@ class _TaggableManager(models.Manager):
             pk_set=old_ids,
             using=db,
         )
+        
+        # Get tags after change
+        next_tags = list(self.names())
+        
+        # Send signal to record history
+        if tags_being_removed:
+            tags_changed.send(
+                sender=self.__class__,
+                instance=self.instance,
+                action="removed",
+                tags=tags_being_removed,
+                previous_tags=previous_tags,
+                next_tags=next_tags,
+                user=user,
+            )
 
     @require_instance_manager
-    def clear(self):
+    def clear(self, user=None):
         self._remove_prefetched_objects()
         db = router.db_for_write(self.through, instance=self.instance)
+        
+        # Get current tags before change
+        previous_tags = list(self.names())
+        
+        # Get all tags being cleared
+        tags_being_cleared = list(
+            self.through._default_manager.using(db)
+            .filter(**self._lookup_kwargs())
+            .values_list("tag__name", flat=True)
+        )
 
         signals.m2m_changed.send(
             sender=self.through,
@@ -402,6 +476,163 @@ class _TaggableManager(models.Manager):
             pk_set=None,
             using=db,
         )
+        
+        # Get tags after change
+        next_tags = list(self.names())
+        
+        # Send signal to record history
+        if tags_being_cleared:
+            tags_changed.send(
+                sender=self.__class__,
+                instance=self.instance,
+                action="cleared",
+                tags=tags_being_cleared,
+                previous_tags=previous_tags,
+                next_tags=next_tags,
+                user=user,
+            )
+    
+    @require_instance_manager
+    def set(self, tags, *, through_defaults=None, user=None, **kwargs):
+        """
+        Set the object's tags to the given n tags. If the clear kwarg is True
+        then all existing tags are removed (using `.clear()`) and the new tags
+        added. Otherwise, only those tags that are not present in the args are
+        removed and any new tags added.
+
+        Any kwarg apart from 'clear' will be passed when adding tags.
+
+        """
+        db = router.db_for_write(self.through, instance=self.instance)
+        
+        # Get current tags before change
+        previous_tags = list(self.names())
+        
+        # Get all tag names being set
+        tag_kwargs = kwargs.pop("tag_kwargs", {})
+        tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
+        tags_being_set = [t.name for t in tag_objs]
+
+        clear = kwargs.pop("clear", False)
+
+        if clear:
+            self.clear(user=user)
+            self.add(*tags, through_defaults=through_defaults, tag_kwargs=tag_kwargs, user=user, **kwargs)
+        else:
+            # make sure we're working with a collection of a uniform type
+            objs = self._to_tag_model_instances(tags, tag_kwargs)
+
+            # get the existing tag strings
+            old_tag_strs = set(
+                self.through._default_manager.using(db)
+                .filter(**self._lookup_kwargs())
+                .values_list("tag__name", flat=True)
+            )
+
+            new_objs = []
+            for obj in objs:
+                if obj.name in old_tag_strs:
+                    old_tag_strs.remove(obj.name)
+                else:
+                    new_objs.append(obj)
+
+            self.remove(*old_tag_strs, user=user)
+            self.add(*new_objs, through_defaults=through_defaults, user=user, **kwargs)
+        
+        # Get tags after change
+        next_tags = list(self.names())
+        
+        # Send signal to record history - only if tags actually changed
+        if set(previous_tags) != set(next_tags):
+            # If this is an undo operation, we don't want to record it again
+            if not _undo_in_progress:
+                tags_changed.send(
+                    sender=self.__class__,
+                    instance=self.instance,
+                    action="set",
+                    tags=tags_being_set,
+                    previous_tags=previous_tags,
+                    next_tags=next_tags,
+                    user=user,
+                )
+    
+    @require_instance_manager
+    def history(self, page=None, per_page=20, start=None, end=None):
+        """
+        Get tag change history for this object.
+        
+        Args:
+            page: Page number for pagination (optional).
+            per_page: Number of records per page (default: 20).
+            start: Start datetime for filtering (optional).
+            end: End datetime for filtering (optional).
+        
+        Returns:
+            QuerySet or Page of TagHistory objects.
+        """
+        qs = TagHistory.objects.for_object(self.instance)
+        
+        if start or end:
+            qs = qs.in_time_range(start, end)
+        
+        if page is not None:
+            return TagHistory.paginate_history(qs, page, per_page)
+        
+        return qs
+    
+    @require_instance_manager
+    def undo(self, step=1, user=None):
+        """
+        Undo the last N tag change operations.
+        
+        Args:
+            step: Number of steps to undo (default: 1).
+            user: User performing the undo (optional).
+        
+        Returns:
+            List of TagHistory records that were undone.
+        """
+        history = self.history()[:step]
+        undone_records = []
+        
+        for record in reversed(list(history)):
+            with undo_operation():
+                # Restore previous state
+                self.set(record.previous_tags, user=user)
+            
+            undone_records.append(record)
+        
+        return undone_records
+    
+    @require_instance_manager
+    def diff(self, history_id1=None, history_id2=None, history1=None, history2=None):
+        """
+        Get the difference between two tag history states.
+        
+        Args:
+            history_id1: ID of first TagHistory record.
+            history_id2: ID of second TagHistory record.
+            history1: First TagHistory object (alternative to history_id1).
+            history2: Second TagHistory object (alternative to history_id2).
+        
+        Returns:
+            Dict with 'added' and 'removed' tag lists.
+        """
+        if history_id1 is not None:
+            history1 = TagHistory.objects.get(id=history_id1)
+        if history_id2 is not None:
+            history2 = TagHistory.objects.get(id=history_id2)
+        
+        if history1 is None or history2 is None:
+            raise ValueError("Must provide both history records or IDs")
+        
+        tags1 = set(history1.next_tags)
+        tags2 = set(history2.next_tags)
+        
+        return {
+            "added": sorted(tags2 - tags1),
+            "removed": sorted(tags1 - tags2),
+        }
 
     def most_common(self, min_count=None, extra_filters=None):
         queryset = (

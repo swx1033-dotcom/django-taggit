@@ -1,11 +1,29 @@
 from django.contrib import admin
+from django.contrib.contenttypes.admin import GenericTabularInline
 from django.db import transaction
 from django.shortcuts import redirect, render
 from django.urls import path
 
-from taggit.models import Tag, TaggedItem
+from taggit.models import Tag, TaggedItem, TagHistory
 
 from .forms import MergeTagsForm
+
+
+class TagHistoryInline(GenericTabularInline):
+    model = TagHistory
+    extra = 0
+    readonly_fields = ["timestamp", "action", "user", "tags", "previous_tags", "next_tags"]
+    can_delete = False
+
+
+@admin.register(TagHistory)
+class TagHistoryAdmin(admin.ModelAdmin):
+    list_display = ["timestamp", "action", "content_object", "user"]
+    list_filter = ["action", "timestamp", "content_type"]
+    readonly_fields = ["timestamp", "action", "user", "content_object", "tags", "previous_tags", "next_tags"]
+    search_fields = ["tags", "previous_tags", "next_tags"]
+    date_hierarchy = "timestamp"
+    ordering = ["-timestamp"]
 
 
 class TaggedItemInline(admin.StackedInline):

@@ -1,7 +1,12 @@
+import json
+from datetime import timedelta
+
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
+from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db import IntegrityError, models, router, transaction
+from django.utils import timezone
 from django.utils.text import slugify
 from django.utils.translation import gettext
 from django.utils.translation import gettext_lazy as _
@@ -244,3 +249,135 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
                 name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
             )
         ]
+
+
+class TagHistoryQuerySet(models.QuerySet):
+    """QuerySet for TagHistory model with custom methods."""
+
+    def for_object(self, instance):
+        """Filter history records for a specific object."""
+        return self.filter(
+            content_type=ContentType.objects.get_for_model(instance),
+            object_id=instance.pk,
+        )
+
+    def in_time_range(self, start=None, end=None):
+        """Filter history records within a time range."""
+        qs = self
+        if start:
+            qs = qs.filter(timestamp__gte=start)
+        if end:
+            qs = qs.filter(timestamp__lte=end)
+        return qs
+
+    def older_than(self, days):
+        """Filter history records older than specified number of days."""
+        cutoff = timezone.now() - timedelta(days=days)
+        return self.filter(timestamp__lt=cutoff)
+
+
+class TagHistoryManager(models.Manager.from_queryset(TagHistoryQuerySet)):
+    """Manager for TagHistory model."""
+
+    pass
+
+
+class TagHistory(models.Model):
+    """Model to store tag change history."""
+
+    ACTION_CHOICES = [
+        ("added", _("Added")),
+        ("removed", _("Removed")),
+        ("cleared", _("Cleared")),
+        ("set", _("Set")),
+    ]
+
+    timestamp = models.DateTimeField(
+        verbose_name=_("timestamp"),
+        auto_now_add=True,
+        db_index=True,
+        help_text=_("When the tag change occurred."),
+    )
+    action = models.CharField(
+        verbose_name=_("action"),
+        max_length=20,
+        choices=ACTION_CHOICES,
+        db_index=True,
+        help_text=_("The type of tag change action."),
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        verbose_name=_("user"),
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        help_text=_("User who performed the action, if available."),
+    )
+    content_type = models.ForeignKey(
+        ContentType,
+        verbose_name=_("content type"),
+        on_delete=models.CASCADE,
+        related_name="taggit_tag_history_items",
+    )
+    object_id = models.CharField(
+        verbose_name=_("object ID"),
+        max_length=255,
+        db_index=True,
+        help_text=_("Primary key of the object that was tagged."),
+    )
+    content_object = GenericForeignKey("content_type", "object_id")
+    tags = models.JSONField(
+        verbose_name=_("tags"),
+        default=list,
+        help_text=_("JSON list of tags affected by the action."),
+    )
+    previous_tags = models.JSONField(
+        verbose_name=_("previous tags"),
+        default=list,
+        blank=True,
+        help_text=_("JSON list of tags before the action."),
+    )
+    next_tags = models.JSONField(
+        verbose_name=_("next tags"),
+        default=list,
+        blank=True,
+        help_text=_("JSON list of tags after the action."),
+    )
+
+    objects = TagHistoryManager()
+
+    class Meta:
+        app_label = "taggit"
+        verbose_name = _("tag history")
+        verbose_name_plural = _("tag histories")
+        ordering = ["-timestamp"]
+        indexes = [
+            models.Index(fields=["content_type", "object_id"]),
+            models.Index(fields=["timestamp", "content_type", "object_id"]),
+        ]
+
+    def __str__(self):
+        return gettext("%(action)s on %(object)s at %(timestamp)s") % {
+            "action": self.get_action_display(),
+            "object": self.content_object,
+            "timestamp": self.timestamp,
+        }
+
+    def get_tag_names(self):
+        """Get the list of tag names from this history record."""
+        return self.tags
+
+    @property
+    def tag_names(self):
+        return self.get_tag_names()
+
+    @classmethod
+    def paginate_history(cls, queryset, page=1, per_page=20):
+        """Paginate history queryset."""
+        paginator = Paginator(queryset, per_page)
+        try:
+            return paginator.page(page)
+        except PageNotAnInteger:
+            return paginator.page(1)
+        except EmptyPage:
+            return paginator.page(paginator.num_pages)

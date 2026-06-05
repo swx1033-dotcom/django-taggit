@@ -1,0 +1,762 @@
+diff --git a/HISTORY_FEATURE_README.md b/HISTORY_FEATURE_README.md
+new file mode 100644
+index 0000000..1d74abb
+--- /dev/null
++++ b/HISTORY_FEATURE_README.md
+@@ -0,0 +1,106 @@
++# Django-Taggit History Feature
++
++This document describes the new tag history functionality added to django-taggit.
++
++## Features
++
++1. **Tag History Model**: Records all tag changes with timestamp, action, user, and affected tags
++2. **Automatic History Recording**: Uses Django signals to record changes on add/remove/clear/set
++3. **History API**: `obj.tags.history()` - retrieves tag history with pagination and date filtering
++4. **Undo Feature**: `obj.tags.undo(step=N)` - reverts last N tag changes
++5. **Diff Feature**: `obj.tags.diff(history_id1, history_id2)` - compares two tag states
++6. **Cleanup Command**: `python manage.py cleanup_tag_history --keep-days=90` - removes old records
++7. **Admin Integration**: TagHistory model registered in Django admin
++
++## Setup
++
++1. Add `taggit` to your `INSTALLED_APPS` (should already be there)
++2. Run migrations to create the TagHistory table:
++   ```bash
++   python manage.py makemigrations taggit
++   python manage.py migrate
++   ```
++
++## Usage Examples
++
++### Basic Tag Operations (with user tracking)
++```python
++# Adding tags
++my_object.tags.add("django", "python", user=request.user)
++
++# Removing tags
++my_object.tags.remove("python", user=request.user)
++
++# Setting tags
++my_object.tags.set(["django", "web"], user=request.user)
++
++# Clearing tags
++my_object.tags.clear(user=request.user)
++```
++
++### History API
++```python
++# Get all history for an object
++history = my_object.tags.history()
++
++# Get paginated history
++page = my_object.tags.history(page=1, per_page=20)
++
++# Get history within date range
++from datetime import datetime, timedelta
++start_date = datetime.now() - timedelta(days=7)
++history = my_object.tags.history(start=start_date)
++```
++
++### Undo Feature
++```python
++# Undo last change
++undone = my_object.tags.undo(step=1, user=request.user)
++
++# Undo last 3 changes
++undone = my_object.tags.undo(step=3, user=request.user)
++```
++
++### Diff Feature
++```python
++# Get diff between two history entries
++history1 = my_object.tags.history().first()
++history2 = my_object.tags.history().last()
++diff = my_object.tags.diff(history1=history1, history2=history2)
++
++# Or by ID
++diff = my_object.tags.diff(history_id1=1, history_id2=5)
++
++# Result format: {'added': ['tag1', 'tag2'], 'removed': ['tag3']}
++```
++
++### Cleanup Command
++```bash
++# Remove records older than 90 days (default)
++python manage.py cleanup_tag_history
++
++# Remove records older than 30 days
++python manage.py cleanup_tag_history --keep-days=30
++
++# Dry run to see what would be deleted
++python manage.py cleanup_tag_history --keep-days=90 --dry-run
++```
++
++## Model Reference: TagHistory
++
++| Field | Type | Description |
++|-------|------|-------------|
++| `timestamp` | DateTime | When the change occurred |
++| `action` | CharField | Action type: added/removed/cleared/set |
++| `user` | ForeignKey | User who made the change (optional) |
++| `content_type` | ForeignKey | Content type of the tagged object |
++| `object_id` | CharField | ID of the tagged object |
++| `tags` | JSONField | List of tags affected by the action |
++| `previous_tags` | JSONField | Tags before the change |
++| `next_tags` | JSONField | Tags after the change |
++
++## Performance Considerations
++
++- Uses Django's bulk operations for cleanup
++- TagHistory table has indexes on common query fields
++- History API supports pagination for large datasets
+diff --git a/taggit/admin.py b/taggit/admin.py
+index 0f975e8..3c064bb 100644
+--- a/taggit/admin.py
++++ b/taggit/admin.py
+@@ -1,13 +1,31 @@
+ from django.contrib import admin
++from django.contrib.contenttypes.admin import GenericTabularInline
+ from django.db import transaction
+ from django.shortcuts import redirect, render
+ from django.urls import path
+ 
+-from taggit.models import Tag, TaggedItem
++from taggit.models import Tag, TaggedItem, TagHistory
+ 
+ from .forms import MergeTagsForm
+ 
+ 
++class TagHistoryInline(GenericTabularInline):
++    model = TagHistory
++    extra = 0
++    readonly_fields = ["timestamp", "action", "user", "tags", "previous_tags", "next_tags"]
++    can_delete = False
++
++
++@admin.register(TagHistory)
++class TagHistoryAdmin(admin.ModelAdmin):
++    list_display = ["timestamp", "action", "content_object", "user"]
++    list_filter = ["action", "timestamp", "content_type"]
++    readonly_fields = ["timestamp", "action", "user", "content_object", "tags", "previous_tags", "next_tags"]
++    search_fields = ["tags", "previous_tags", "next_tags"]
++    date_hierarchy = "timestamp"
++    ordering = ["-timestamp"]
++
++
+ class TaggedItemInline(admin.StackedInline):
+     model = TaggedItem
+ 
+diff --git a/taggit/apps.py b/taggit/apps.py
+index 44f9b4e..ac7ad91 100644
+--- a/taggit/apps.py
++++ b/taggit/apps.py
+@@ -6,3 +6,10 @@ class TaggitAppConfig(BaseConfig):
+     name = "taggit"
+     verbose_name = _("Taggit")
+     default_auto_field = "django.db.models.AutoField"
++
++    def ready(self):
++        """Connect signal handlers when the app is ready."""
++        from taggit.handlers import record_tag_history
++        from taggit.signals import tags_changed
++        
++        tags_changed.connect(record_tag_history)
+diff --git a/taggit/handlers.py b/taggit/handlers.py
+new file mode 100644
+index 0000000..c3bf9e3
+--- /dev/null
++++ b/taggit/handlers.py
+@@ -0,0 +1,33 @@
++"""
++Signal handlers for django-taggit history.
++"""
++
++from django.contrib.contenttypes.models import ContentType
++
++from taggit.models import TagHistory
++
++
++def record_tag_history(sender, instance, action, tags, previous_tags, next_tags, user=None, **kwargs):
++    """
++    Record tag change history.
++    
++    Args:
++        sender: The model class that sent the signal.
++        instance: The instance whose tags were changed.
++        action: The action performed ('added', 'removed', 'cleared', 'set').
++        tags: List of tags affected by this action.
++        previous_tags: List of tags before the action.
++        next_tags: List of tags after the action.
++        user: The user who performed the action (optional).
++    """
++    content_type = ContentType.objects.get_for_model(instance)
++    
++    TagHistory.objects.create(
++        action=action,
++        user=user,
++        content_type=content_type,
++        object_id=str(instance.pk),
++        tags=tags,
++        previous_tags=previous_tags,
++        next_tags=next_tags,
++    )
+diff --git a/taggit/management/commands/cleanup_tag_history.py b/taggit/management/commands/cleanup_tag_history.py
+new file mode 100644
+index 0000000..ac441ec
+--- /dev/null
++++ b/taggit/management/commands/cleanup_tag_history.py
+@@ -0,0 +1,53 @@
++"""
++Django management command to clean up old tag history records.
++"""
++
++from django.core.management.base import BaseCommand, CommandError
++from django.utils.translation import gettext_lazy as _
++
++from taggit.models import TagHistory
++
++
++class Command(BaseCommand):
++    help = _("Clean up old tag history records.")
++
++    def add_arguments(self, parser):
++        parser.add_argument(
++            "--keep-days",
++            type=int,
++            default=90,
++            help=_("Number of days to keep history records (default: 90)"),
++        )
++        parser.add_argument(
++            "--dry-run",
++            action="store_true",
++            help=_("Show what would be deleted without actually deleting"),
++        )
++
++    def handle(self, *args, **options):
++        keep_days = options["keep_days"]
++        dry_run = options["dry_run"]
++        
++        if keep_days < 1:
++            raise CommandError(_("--keep-days must be at least 1"))
++        
++        # Get queryset of old records
++        old_records = TagHistory.objects.older_than(keep_days)
++        count = old_records.count()
++        
++        if dry_run:
++            self.stdout.write(
++                self.style.SUCCESS(
++                    _("Would delete %(count)d tag history records older than %(days)d days")
++                    % {"count": count, "days": keep_days}
++                )
++            )
++        else:
++            # Delete in bulk for performance
++            deleted, _ = old_records.delete()
++            self.stdout.write(
++                self.style.SUCCESS(
++                    _("Successfully deleted %(count)d tag history records older than %(days)d days")
++                    % {"count": deleted, "days": keep_days}
++                )
++            )
+diff --git a/taggit/managers.py b/taggit/managers.py
+index 04d2afa..41c7331 100644
+--- a/taggit/managers.py
++++ b/taggit/managers.py
+@@ -1,4 +1,5 @@
+ import uuid
++from contextlib import contextmanager
+ from operator import attrgetter
+ 
+ from django.conf import settings
+@@ -19,14 +20,33 @@ from django.utils.text import capfirst
+ from django.utils.translation import gettext_lazy as _
+ 
+ from taggit.forms import TagField
++from taggit.handlers import record_tag_history
+ from taggit.models import (
+     CommonGenericTaggedItemBase,
+     GenericUUIDTaggedItemBase,
++    TagHistory,
+     TaggedItem,
+ )
++from taggit.signals import tags_changed
+ from taggit.utils import require_instance_manager
+ 
+ 
++# Context manager to prevent undo operations from being recorded multiple times
++_undo_in_progress = False
++
++
++@contextmanager
++def undo_operation():
++    """Context manager to mark an operation as an undo."""
++    global _undo_in_progress
++    old_value = _undo_in_progress
++    _undo_in_progress = True
++    try:
++        yield
++    finally:
++        _undo_in_progress = old_value
++
++
+ class ExtraJoinRestriction:
+     """
+     An extra restriction used for contenttype restriction in joins.
+@@ -164,12 +184,15 @@ class _TaggableManager(models.Manager):
+             prefetch_cache.pop(self.prefetch_cache_name, None)
+ 
+     @require_instance_manager
+-    def add(self, *tags, through_defaults=None, tag_kwargs=None, **kwargs):
++    def add(self, *tags, through_defaults=None, tag_kwargs=None, user=None, **kwargs):
+         self._remove_prefetched_objects()
+         if tag_kwargs is None:
+             tag_kwargs = {}
+         db = router.db_for_write(self.through, instance=self.instance)
+ 
++        # Get current tags before change
++        previous_tags = list(self.names())
++        
+         tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
+         new_ids = {t.pk for t in tag_objs}
+ 
+@@ -182,6 +205,9 @@ class _TaggableManager(models.Manager):
+         )
+ 
+         new_ids = new_ids - set(vals)
++        
++        # Get tags actually being added
++        tags_being_added = [t.name for t in tag_objs if t.pk in new_ids]
+ 
+         signals.m2m_changed.send(
+             sender=self.through,
+@@ -207,6 +233,21 @@ class _TaggableManager(models.Manager):
+             pk_set=new_ids,
+             using=db,
+         )
++        
++        # Get tags after change
++        next_tags = list(self.names())
++        
++        # Send signal to record history
++        if tags_being_added:
++            tags_changed.send(
++                sender=self.__class__,
++                instance=self.instance,
++                action="added",
++                tags=tags_being_added,
++                previous_tags=previous_tags,
++                next_tags=next_tags,
++                user=user,
++            )
+ 
+     def _to_tag_model_instances(self, tags, tag_kwargs):
+         """
+@@ -341,12 +382,15 @@ class _TaggableManager(models.Manager):
+             self.add(*new_objs, through_defaults=through_defaults, **kwargs)
+ 
+     @require_instance_manager
+-    def remove(self, *tags):
++    def remove(self, *tags, user=None):
+         if not tags:
+             return
+ 
+         self._remove_prefetched_objects()
+         db = router.db_for_write(self.through, instance=self.instance)
++        
++        # Get current tags before change
++        previous_tags = list(self.names())
+ 
+         qs = (
+             self.through._default_manager.using(db)
+@@ -355,6 +399,11 @@ class _TaggableManager(models.Manager):
+         )
+ 
+         old_ids = set(qs.values_list("tag_id", flat=True))
++        
++        # Get tags actually being removed
++        tags_being_removed = list(
++            qs.values_list("tag__name", flat=True)
++        )
+ 
+         signals.m2m_changed.send(
+             sender=self.through,
+@@ -375,11 +424,36 @@ class _TaggableManager(models.Manager):
+             pk_set=old_ids,
+             using=db,
+         )
++        
++        # Get tags after change
++        next_tags = list(self.names())
++        
++        # Send signal to record history
++        if tags_being_removed:
++            tags_changed.send(
++                sender=self.__class__,
++                instance=self.instance,
++                action="removed",
++                tags=tags_being_removed,
++                previous_tags=previous_tags,
++                next_tags=next_tags,
++                user=user,
++            )
+ 
+     @require_instance_manager
+-    def clear(self):
++    def clear(self, user=None):
+         self._remove_prefetched_objects()
+         db = router.db_for_write(self.through, instance=self.instance)
++        
++        # Get current tags before change
++        previous_tags = list(self.names())
++        
++        # Get all tags being cleared
++        tags_being_cleared = list(
++            self.through._default_manager.using(db)
++            .filter(**self._lookup_kwargs())
++            .values_list("tag__name", flat=True)
++        )
+ 
+         signals.m2m_changed.send(
+             sender=self.through,
+@@ -402,6 +476,163 @@ class _TaggableManager(models.Manager):
+             pk_set=None,
+             using=db,
+         )
++        
++        # Get tags after change
++        next_tags = list(self.names())
++        
++        # Send signal to record history
++        if tags_being_cleared:
++            tags_changed.send(
++                sender=self.__class__,
++                instance=self.instance,
++                action="cleared",
++                tags=tags_being_cleared,
++                previous_tags=previous_tags,
++                next_tags=next_tags,
++                user=user,
++            )
++    
++    @require_instance_manager
++    def set(self, tags, *, through_defaults=None, user=None, **kwargs):
++        """
++        Set the object's tags to the given n tags. If the clear kwarg is True
++        then all existing tags are removed (using `.clear()`) and the new tags
++        added. Otherwise, only those tags that are not present in the args are
++        removed and any new tags added.
++
++        Any kwarg apart from 'clear' will be passed when adding tags.
++
++        """
++        db = router.db_for_write(self.through, instance=self.instance)
++        
++        # Get current tags before change
++        previous_tags = list(self.names())
++        
++        # Get all tag names being set
++        tag_kwargs = kwargs.pop("tag_kwargs", {})
++        tag_objs = self._to_tag_model_instances(tags, tag_kwargs)
++        tags_being_set = [t.name for t in tag_objs]
++
++        clear = kwargs.pop("clear", False)
++
++        if clear:
++            self.clear(user=user)
++            self.add(*tags, through_defaults=through_defaults, tag_kwargs=tag_kwargs, user=user, **kwargs)
++        else:
++            # make sure we're working with a collection of a uniform type
++            objs = self._to_tag_model_instances(tags, tag_kwargs)
++
++            # get the existing tag strings
++            old_tag_strs = set(
++                self.through._default_manager.using(db)
++                .filter(**self._lookup_kwargs())
++                .values_list("tag__name", flat=True)
++            )
++
++            new_objs = []
++            for obj in objs:
++                if obj.name in old_tag_strs:
++                    old_tag_strs.remove(obj.name)
++                else:
++                    new_objs.append(obj)
++
++            self.remove(*old_tag_strs, user=user)
++            self.add(*new_objs, through_defaults=through_defaults, user=user, **kwargs)
++        
++        # Get tags after change
++        next_tags = list(self.names())
++        
++        # Send signal to record history - only if tags actually changed
++        if set(previous_tags) != set(next_tags):
++            # If this is an undo operation, we don't want to record it again
++            if not _undo_in_progress:
++                tags_changed.send(
++                    sender=self.__class__,
++                    instance=self.instance,
++                    action="set",
++                    tags=tags_being_set,
++                    previous_tags=previous_tags,
++                    next_tags=next_tags,
++                    user=user,
++                )
++    
++    @require_instance_manager
++    def history(self, page=None, per_page=20, start=None, end=None):
++        """
++        Get tag change history for this object.
++        
++        Args:
++            page: Page number for pagination (optional).
++            per_page: Number of records per page (default: 20).
++            start: Start datetime for filtering (optional).
++            end: End datetime for filtering (optional).
++        
++        Returns:
++            QuerySet or Page of TagHistory objects.
++        """
++        qs = TagHistory.objects.for_object(self.instance)
++        
++        if start or end:
++            qs = qs.in_time_range(start, end)
++        
++        if page is not None:
++            return TagHistory.paginate_history(qs, page, per_page)
++        
++        return qs
++    
++    @require_instance_manager
++    def undo(self, step=1, user=None):
++        """
++        Undo the last N tag change operations.
++        
++        Args:
++            step: Number of steps to undo (default: 1).
++            user: User performing the undo (optional).
++        
++        Returns:
++            List of TagHistory records that were undone.
++        """
++        history = self.history()[:step]
++        undone_records = []
++        
++        for record in reversed(list(history)):
++            with undo_operation():
++                # Restore previous state
++                self.set(record.previous_tags, user=user)
++            
++            undone_records.append(record)
++        
++        return undone_records
++    
++    @require_instance_manager
++    def diff(self, history_id1=None, history_id2=None, history1=None, history2=None):
++        """
++        Get the difference between two tag history states.
++        
++        Args:
++            history_id1: ID of first TagHistory record.
++            history_id2: ID of second TagHistory record.
++            history1: First TagHistory object (alternative to history_id1).
++            history2: Second TagHistory object (alternative to history_id2).
++        
++        Returns:
++            Dict with 'added' and 'removed' tag lists.
++        """
++        if history_id1 is not None:
++            history1 = TagHistory.objects.get(id=history_id1)
++        if history_id2 is not None:
++            history2 = TagHistory.objects.get(id=history_id2)
++        
++        if history1 is None or history2 is None:
++            raise ValueError("Must provide both history records or IDs")
++        
++        tags1 = set(history1.next_tags)
++        tags2 = set(history2.next_tags)
++        
++        return {
++            "added": sorted(tags2 - tags1),
++            "removed": sorted(tags1 - tags2),
++        }
+ 
+     def most_common(self, min_count=None, extra_filters=None):
+         queryset = (
+diff --git a/taggit/models.py b/taggit/models.py
+index 016c95b..e293132 100644
+--- a/taggit/models.py
++++ b/taggit/models.py
+@@ -1,7 +1,12 @@
++import json
++from datetime import timedelta
++
+ from django.conf import settings
+ from django.contrib.contenttypes.fields import GenericForeignKey
+ from django.contrib.contenttypes.models import ContentType
++from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
+ from django.db import IntegrityError, models, router, transaction
++from django.utils import timezone
+ from django.utils.text import slugify
+ from django.utils.translation import gettext
+ from django.utils.translation import gettext_lazy as _
+@@ -244,3 +249,135 @@ class TaggedItem(GenericTaggedItemBase, TaggedItemBase):
+                 name="taggit_taggeditem_content_type_id_object_id_tag_id_4bb97a8e_uniq",
+             )
+         ]
++
++
++class TagHistoryQuerySet(models.QuerySet):
++    """QuerySet for TagHistory model with custom methods."""
++
++    def for_object(self, instance):
++        """Filter history records for a specific object."""
++        return self.filter(
++            content_type=ContentType.objects.get_for_model(instance),
++            object_id=instance.pk,
++        )
++
++    def in_time_range(self, start=None, end=None):
++        """Filter history records within a time range."""
++        qs = self
++        if start:
++            qs = qs.filter(timestamp__gte=start)
++        if end:
++            qs = qs.filter(timestamp__lte=end)
++        return qs
++
++    def older_than(self, days):
++        """Filter history records older than specified number of days."""
++        cutoff = timezone.now() - timedelta(days=days)
++        return self.filter(timestamp__lt=cutoff)
++
++
++class TagHistoryManager(models.Manager.from_queryset(TagHistoryQuerySet)):
++    """Manager for TagHistory model."""
++
++    pass
++
++
++class TagHistory(models.Model):
++    """Model to store tag change history."""
++
++    ACTION_CHOICES = [
++        ("added", _("Added")),
++        ("removed", _("Removed")),
++        ("cleared", _("Cleared")),
++        ("set", _("Set")),
++    ]
++
++    timestamp = models.DateTimeField(
++        verbose_name=_("timestamp"),
++        auto_now_add=True,
++        db_index=True,
++        help_text=_("When the tag change occurred."),
++    )
++    action = models.CharField(
++        verbose_name=_("action"),
++        max_length=20,
++        choices=ACTION_CHOICES,
++        db_index=True,
++        help_text=_("The type of tag change action."),
++    )
++    user = models.ForeignKey(
++        settings.AUTH_USER_MODEL,
++        verbose_name=_("user"),
++        on_delete=models.SET_NULL,
++        null=True,
++        blank=True,
++        help_text=_("User who performed the action, if available."),
++    )
++    content_type = models.ForeignKey(
++        ContentType,
++        verbose_name=_("content type"),
++        on_delete=models.CASCADE,
++        related_name="taggit_tag_history_items",
++    )
++    object_id = models.CharField(
++        verbose_name=_("object ID"),
++        max_length=255,
++        db_index=True,
++        help_text=_("Primary key of the object that was tagged."),
++    )
++    content_object = GenericForeignKey("content_type", "object_id")
++    tags = models.JSONField(
++        verbose_name=_("tags"),
++        default=list,
++        help_text=_("JSON list of tags affected by the action."),
++    )
++    previous_tags = models.JSONField(
++        verbose_name=_("previous tags"),
++        default=list,
++        blank=True,
++        help_text=_("JSON list of tags before the action."),
++    )
++    next_tags = models.JSONField(
++        verbose_name=_("next tags"),
++        default=list,
++        blank=True,
++        help_text=_("JSON list of tags after the action."),
++    )
++
++    objects = TagHistoryManager()
++
++    class Meta:
++        app_label = "taggit"
++        verbose_name = _("tag history")
++        verbose_name_plural = _("tag histories")
++        ordering = ["-timestamp"]
++        indexes = [
++            models.Index(fields=["content_type", "object_id"]),
++            models.Index(fields=["timestamp", "content_type", "object_id"]),
++        ]
++
++    def __str__(self):
++        return gettext("%(action)s on %(object)s at %(timestamp)s") % {
++            "action": self.get_action_display(),
++            "object": self.content_object,
++            "timestamp": self.timestamp,
++        }
++
++    def get_tag_names(self):
++        """Get the list of tag names from this history record."""
++        return self.tags
++
++    @property
++    def tag_names(self):
++        return self.get_tag_names()
++
++    @classmethod
++    def paginate_history(cls, queryset, page=1, per_page=20):
++        """Paginate history queryset."""
++        paginator = Paginator(queryset, per_page)
++        try:
++            return paginator.page(page)
++        except PageNotAnInteger:
++            return paginator.page(1)
++        except EmptyPage:
++            return paginator.page(paginator.num_pages)
+diff --git a/taggit/signals.py b/taggit/signals.py
+new file mode 100644
+index 0000000..fb168af
+--- /dev/null
++++ b/taggit/signals.py
+@@ -0,0 +1,17 @@
++"""
++Custom signals for django-taggit.
++"""
++
++import django.dispatch
++
++# Signal sent when tags are changed
++tags_changed = django.dispatch.Signal(
++    providing_args=[
++        "instance",
++        "action",
++        "tags",
++        "previous_tags",
++        "next_tags",
++        "user",
++    ]
++)
